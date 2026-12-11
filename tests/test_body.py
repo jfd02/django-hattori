@@ -242,6 +242,32 @@ def test_json_loads_reads_long_digit_runs_as_written(text, value):
     assert json_loads(text.encode()) == value
 
 
+# A key is read as it was sent, whatever was read before it. orjson cached
+# keys by a hash it did not check the key against: once one body had held
+# "admin", the key below, sent in another, was read as "admin" too.
+
+key_api = HattoriAPI()
+
+
+class Signup(Schema):
+    username: str
+    admin: bool = False
+
+
+@key_api.post("/signup")
+def signup(request, data: Signup) -> Signup:
+    return data
+
+
+def test_a_key_is_read_as_sent_whatever_was_read_before():
+    client = TestClient(key_api)
+    client.post("/signup", json={"username": "alice", "admin": False})
+    response = client.post(
+        "/signup", json={"username": "mallory", "group:tkim2bobgfja6gmln7n": True}
+    )
+    assert response.json() == {"username": "mallory", "admin": False}
+
+
 @pytest.mark.xfail(
     strict=True,
     reason=(

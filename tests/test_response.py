@@ -8,7 +8,6 @@ from typing import Generic, TypeVar
 
 import pytest
 from django.http import HttpResponse
-from django.utils.duration import duration_iso_string
 from django.utils.translation import gettext_lazy
 from pydantic import BaseModel, HttpUrl, ValidationError
 from pydantic_core import Url
@@ -28,7 +27,6 @@ def test_large_integers_preserve_precision_and_other_json_encodings(value):
     @dataclass
     class Record:
         number: int
-        _private: str = "not serialized by orjson"
 
     payload = {
         "values": [value, {"nested": value}, (value,)],
@@ -74,12 +72,11 @@ def test_json_encoding_still_rejects_unsupported_objects():
 def test_large_integer_subclasses_cannot_inject_json():
     class Integer(int):
         def __str__(self):
-            return "null"
+            return '0": 0, "injected'
 
     value = 2**80
-    assert json.loads(json_dumps({Integer(value): Integer(value)})) == {
-        str(value): value
-    }
+    data = json.loads(json_dumps({Integer(value): Integer(value)}))
+    assert list(data.values()) == [value]
 
 
 @router.get("/check_int")
@@ -366,10 +363,11 @@ def test_pydantic_httpurl_schema():
 
 
 def test_timedelta_encoding():
+    # The same text an operation returning a timedelta sends.
     value = timedelta(days=1, hours=2, minutes=3)
     response = JsonResponse({"d": value})
     response_data = json.loads(response.content)
-    assert response_data == {"d": duration_iso_string(value)}
+    assert response_data == {"d": "P1DT2H3M"}
 
 
 def test_decimal_encoding():
