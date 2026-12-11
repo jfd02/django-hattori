@@ -1,8 +1,8 @@
-import re
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Annotated, Any, TypeVar
 
 from hattori.params import functions as param_functions
+from hattori.params.functions import P
 
 __all__ = [
     "Body",
@@ -72,41 +72,3 @@ else:
     HeaderEx = Header
     PathEx = Path
     QueryEx = Query
-
-
-def P(
-    *,
-    alias: str | None = None,
-    title: str | None = None,
-    description: str | None = None,
-    gt: float | None = None,
-    ge: float | None = None,
-    lt: float | None = None,
-    le: float | None = None,
-    min_length: int | None = None,
-    max_length: int | None = None,
-    pattern: str | re.Pattern[str] | None = None,
-    example: Any = None,
-    examples: dict[str, Any] | None = None,
-    deprecated: bool | None = None,
-    include_in_schema: bool = True,
-    **extra: Any,
-) -> dict[str, Any]:
-    "Arguments for BodyEx, QueryEx, etc."
-    return dict(
-        alias=alias,
-        title=title,
-        description=description,
-        gt=gt,
-        ge=ge,
-        lt=lt,
-        le=le,
-        min_length=min_length,
-        max_length=max_length,
-        pattern=pattern,
-        example=example,
-        examples=examples,
-        deprecated=deprecated,
-        include_in_schema=include_in_schema,
-        **extra,
-    )

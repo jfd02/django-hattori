@@ -1,284 +1,60 @@
-# Yeah, this is a bit strange
-# but the whole point of this module is to make mypy and typehints happy
-# what it basically does makes function XXX that create instance of models.XXX
-# and annotates function with result = Any
-# idea from https://github.com/tiangolo/fastapi/blob/master/fastapi/param_functions.py
-import re
-from typing import Any
+"""Parameter factories retain the constructor signature and accept any view default type."""
+
+from collections.abc import Callable
+from functools import wraps
+from inspect import Parameter, signature
+from typing import Any, Concatenate
 
 from hattori.params import models
 
 
-def Path(  # noqa: N802
-    default: Any = ...,
-    *,
-    alias: str | None = None,
-    title: str | None = None,
-    description: str | None = None,
-    gt: float | None = None,
-    ge: float | None = None,
-    lt: float | None = None,
-    le: float | None = None,
-    min_length: int | None = None,
-    max_length: int | None = None,
-    pattern: str | re.Pattern[str] | None = None,
-    example: Any = None,
-    examples: dict[str, Any] | None = None,
-    deprecated: bool | None = None,
-    include_in_schema: bool = True,
-    **extra: Any,
-) -> Any:
-    return models.Path(
-        default,
-        alias=alias,
-        title=title,
-        description=description,
-        gt=gt,
-        ge=ge,
-        lt=lt,
-        le=le,
-        min_length=min_length,
-        max_length=max_length,
-        pattern=pattern,
-        example=example,
-        examples=examples,
-        deprecated=deprecated,
-        include_in_schema=include_in_schema,
-        **extra,
+def _factory[**Params](model: Callable[Params, models.Param]) -> Callable[Params, Any]:
+    # Any lets a view use Query(...) as the default for an int, a schema, etc.
+    @wraps(model, assigned=("__name__", "__qualname__"), updated=())
+    def declare(*args: Params.args, **kwargs: Params.kwargs) -> Any:
+        return model(*args, **kwargs)
+
+    return declare
+
+
+Path = _factory(models.Path)
+Query = _factory(models.Query)
+Header = _factory(models.Header)
+Cookie = _factory(models.Cookie)
+Body = _factory(models.Body)
+Form = _factory(models.Form)
+File = _factory(models.File)
+
+
+def _keyword_options[**Options](
+    model: Callable[Concatenate[Any, Options], models.Param],
+) -> Callable[Options, dict[str, Any]]:
+    # P() includes the shared defaults in its result. Query's explode option
+    # has historically appeared in the dictionary only when explicitly given.
+    model_signature = signature(model)
+    parameters = [
+        param
+        for param in model_signature.parameters.values()
+        if param.kind in (Parameter.KEYWORD_ONLY, Parameter.VAR_KEYWORD)
+        and param.name != "explode"
+    ]
+    defaults = {
+        param.name: param.default
+        for param in parameters
+        if param.kind == Parameter.KEYWORD_ONLY
+    }
+
+    def P(*args: Options.args, **kwargs: Options.kwargs) -> dict[str, Any]:
+        """Arguments for BodyEx, QueryEx, etc."""
+        if args:
+            raise TypeError("P accepts only keyword arguments")
+        return {**defaults, **kwargs}
+
+    P.__qualname__ = "P"
+    P.__signature__ = model_signature.replace(  # type: ignore[attr-defined]
+        parameters=parameters, return_annotation=dict[str, Any]
     )
+    return P
 
 
-def Query(  # noqa: N802
-    default: Any = ...,
-    *,
-    alias: str | None = None,
-    title: str | None = None,
-    description: str | None = None,
-    gt: float | None = None,
-    ge: float | None = None,
-    lt: float | None = None,
-    le: float | None = None,
-    min_length: int | None = None,
-    max_length: int | None = None,
-    pattern: str | re.Pattern[str] | None = None,
-    example: Any = None,
-    examples: dict[str, Any] | None = None,
-    deprecated: bool | None = None,
-    include_in_schema: bool = True,
-    explode: bool = True,
-    **extra: Any,
-) -> Any:
-    return models.Query(
-        default,
-        alias=alias,
-        title=title,
-        description=description,
-        gt=gt,
-        ge=ge,
-        lt=lt,
-        le=le,
-        min_length=min_length,
-        max_length=max_length,
-        pattern=pattern,
-        example=example,
-        examples=examples,
-        deprecated=deprecated,
-        include_in_schema=include_in_schema,
-        explode=explode,
-        **extra,
-    )
-
-
-def Header(  # noqa: N802
-    default: Any = ...,
-    *,
-    alias: str | None = None,
-    title: str | None = None,
-    description: str | None = None,
-    gt: float | None = None,
-    ge: float | None = None,
-    lt: float | None = None,
-    le: float | None = None,
-    min_length: int | None = None,
-    max_length: int | None = None,
-    pattern: str | re.Pattern[str] | None = None,
-    example: Any = None,
-    examples: dict[str, Any] | None = None,
-    deprecated: bool | None = None,
-    include_in_schema: bool = True,
-    **extra: Any,
-) -> Any:
-    return models.Header(
-        default,
-        alias=alias,
-        title=title,
-        description=description,
-        gt=gt,
-        ge=ge,
-        lt=lt,
-        le=le,
-        min_length=min_length,
-        max_length=max_length,
-        pattern=pattern,
-        example=example,
-        examples=examples,
-        deprecated=deprecated,
-        include_in_schema=include_in_schema,
-        **extra,
-    )
-
-
-def Cookie(  # noqa: N802
-    default: Any = ...,
-    *,
-    alias: str | None = None,
-    title: str | None = None,
-    description: str | None = None,
-    gt: float | None = None,
-    ge: float | None = None,
-    lt: float | None = None,
-    le: float | None = None,
-    min_length: int | None = None,
-    max_length: int | None = None,
-    pattern: str | re.Pattern[str] | None = None,
-    example: Any = None,
-    examples: dict[str, Any] | None = None,
-    deprecated: bool | None = None,
-    include_in_schema: bool = True,
-    **extra: Any,
-) -> Any:
-    return models.Cookie(
-        default,
-        alias=alias,
-        title=title,
-        description=description,
-        gt=gt,
-        ge=ge,
-        lt=lt,
-        le=le,
-        min_length=min_length,
-        max_length=max_length,
-        pattern=pattern,
-        example=example,
-        examples=examples,
-        deprecated=deprecated,
-        include_in_schema=include_in_schema,
-        **extra,
-    )
-
-
-def Body(  # noqa: N802
-    default: Any = ...,
-    *,
-    alias: str | None = None,
-    title: str | None = None,
-    description: str | None = None,
-    gt: float | None = None,
-    ge: float | None = None,
-    lt: float | None = None,
-    le: float | None = None,
-    min_length: int | None = None,
-    max_length: int | None = None,
-    pattern: str | re.Pattern[str] | None = None,
-    example: Any = None,
-    examples: dict[str, Any] | None = None,
-    deprecated: bool | None = None,
-    include_in_schema: bool = True,
-    **extra: Any,
-) -> Any:
-    return models.Body(
-        default,
-        alias=alias,
-        title=title,
-        description=description,
-        gt=gt,
-        ge=ge,
-        lt=lt,
-        le=le,
-        min_length=min_length,
-        max_length=max_length,
-        pattern=pattern,
-        example=example,
-        examples=examples,
-        deprecated=deprecated,
-        include_in_schema=include_in_schema,
-        **extra,
-    )
-
-
-def Form(  # noqa: N802
-    default: Any = ...,
-    *,
-    alias: str | None = None,
-    title: str | None = None,
-    description: str | None = None,
-    gt: float | None = None,
-    ge: float | None = None,
-    lt: float | None = None,
-    le: float | None = None,
-    min_length: int | None = None,
-    max_length: int | None = None,
-    pattern: str | re.Pattern[str] | None = None,
-    example: Any = None,
-    examples: dict[str, Any] | None = None,
-    deprecated: bool | None = None,
-    include_in_schema: bool = True,
-    **extra: Any,
-) -> Any:
-    return models.Form(
-        default,
-        alias=alias,
-        title=title,
-        description=description,
-        gt=gt,
-        ge=ge,
-        lt=lt,
-        le=le,
-        min_length=min_length,
-        max_length=max_length,
-        pattern=pattern,
-        example=example,
-        examples=examples,
-        deprecated=deprecated,
-        include_in_schema=include_in_schema,
-        **extra,
-    )
-
-
-def File(  # noqa: N802
-    default: Any = ...,
-    *,
-    alias: str | None = None,
-    title: str | None = None,
-    description: str | None = None,
-    gt: float | None = None,
-    ge: float | None = None,
-    lt: float | None = None,
-    le: float | None = None,
-    min_length: int | None = None,
-    max_length: int | None = None,
-    pattern: str | re.Pattern[str] | None = None,
-    example: Any = None,
-    examples: dict[str, Any] | None = None,
-    deprecated: bool | None = None,
-    include_in_schema: bool = True,
-    **extra: Any,
-) -> Any:
-    return models.File(
-        default,
-        alias=alias,
-        title=title,
-        description=description,
-        gt=gt,
-        ge=ge,
-        lt=lt,
-        le=le,
-        min_length=min_length,
-        max_length=max_length,
-        pattern=pattern,
-        example=example,
-        examples=examples,
-        deprecated=deprecated,
-        include_in_schema=include_in_schema,
-        **extra,
-    )
+P = _keyword_options(models.Param)

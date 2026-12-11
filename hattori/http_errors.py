@@ -25,17 +25,28 @@ The status code comes from the semantic base (``Conflict`` -> 409,
 member's value.
 """
 
+from copy import deepcopy
+from dataclasses import replace
 from enum import Enum
-from typing import Any, ClassVar, Generic, TypeVar, get_args, get_origin
-
-from hattori.errors import (
-    ApiError,
-    ErrorBody,
-    get_default_error_body,
-    set_default_error_body,
+from typing import (
+    Annotated,
+    Any,
+    ClassVar,
+    Generic,
+    Literal,
+    TypeVar,
+    get_args,
+    get_origin,
 )
 
+import pydantic
+
+from hattori.exceptions import ConfigError
+from hattori.responses import APIReturn
+
 __all__ = [
+    "ErrorBody",
+    "ApiError",
     "EnumT",
     "HTTPError",
     "BadRequest",
@@ -56,6 +67,200 @@ __all__ = [
     "set_default_error_body",
     "get_default_error_body",
 ]
+
+
+class ErrorBody(pydantic.BaseModel):
+    """Default error response body shipped with hattori: ``{code, message}``.
+
+    Use with :class:`ApiError` for a zero-boilerplate error pattern. If your API
+    uses a different shape, subclass :class:`~hattori.APIReturn` directly with
+    your own body type instead.
+    """
+
+    code: str = pydantic.Field(
+        description=(
+            "Stable, machine-readable error code. Branch on this value rather than "
+            "on `message`."
+        )
+    )
+    message: str = pydantic.Field(
+        description=(
+            "Human-readable explanation of the error. The wording can change, so "
+            "don't parse it."
+        )
+    )
+
+    # The error class a narrowed body was generated for, so the OpenAPI schema
+    # can show that class's declared message as the example.
+    __hattori_error__: ClassVar[type[Any] | None] = None
+
+
+_default_error_body: type[ErrorBody] = ErrorBody
+
+
+def set_default_error_body(body: type[ErrorBody]) -> None:
+    """Set the project-wide default body shape for error responses.
+
+    Used as the final fallback when an :class:`ApiError` (or
+    :class:`~hattori.HTTPError`) subclass — and none of its parents — declares
+    its own body via the ``body=`` class kwarg. Call once at startup, e.g. from
+    an ``AppConfig.ready()`` hook.
+
+    An error class takes the default in force when its body is first needed:
+    when a route that returns it is declared, an auth or a permission that
+    returns it is created, or it is instantiated. From then on its body stays
+    what it is, so everything that has seen it agrees. Classes merely defined
+    before this call take the new default; set it before the routes are
+    declared for it to reach all of them.
+
+    The setting is process-wide, like the other two error models: every API in
+    the process shares it.
+    """
+    if not (isinstance(body, type) and issubclass(body, ErrorBody)):
+        raise ConfigError(f"{body!r} must subclass hattori.ErrorBody.")
+    global _default_error_body
+    _default_error_body = body
+
+
+def get_default_error_body() -> type[ErrorBody]:
+    return _default_error_body
+
+
+def resolve_error_body_base(cls: type) -> type[ErrorBody]:
+    """The body shape ``cls`` builds on: nearest ``body=`` kwarg, else the default."""
+    for klass in cls.__mro__:
+        base: type[ErrorBody] | None = klass.__dict__.get(
+            "__hattori_response_body_base__"
+        )
+        if base is not None:
+            return base
+    return _default_error_body
+
+
+def narrowed_error_body(error: type, error_code: str) -> type[ErrorBody]:
+    """A body model for ``error`` whose ``code`` is the constant ``error_code``."""
+    base = resolve_error_body_base(error)
+    code_field = deepcopy(base.model_fields["code"])
+    # Literal already restricts both the value and its type; Pydantic cannot
+    # apply a str field's Strict metadata to a literal schema. A fixed code
+    # must also bypass string normalization, which could change its value.
+    code_field.metadata = [
+        replace(item, strict=None, to_upper=None, to_lower=None, strip_whitespace=None)
+        if isinstance(item, pydantic.StringConstraints)
+        else item
+        for item in code_field.metadata
+        if not isinstance(item, pydantic.Strict)
+    ]
+    # The base's own field rides along, so a description declared on it is
+    # still there once the type is narrowed. A Literal of a runtime value is
+    # not a type mypy can check against `create_model`'s field types.
+    code_type: Any = Annotated[Literal[error_code], code_field]
+    body: type[ErrorBody] = pydantic.create_model(
+        error.__name__,
+        __base__=base,
+        __module__=error.__module__,
+        code=(code_type, ...),
+    )
+    # ApiError supplies code and message by their Python names. Accept names
+    # on this generated model while retaining aliases and the base's validators.
+    # populate_by_name covers Pydantic <2.11; validate_by_name overrides an
+    # explicit alias-only configuration on newer versions.
+    body.model_config.update({"populate_by_name": True, "validate_by_name": True})
+    body.model_rebuild(force=True)
+    body.__hattori_error__ = error
+    return body
+
+
+# The body of each error class that declares a code, once it has been needed.
+_narrowed_bodies: dict[type, type[ErrorBody]] = {}
+
+
+class ApiError(APIReturn[ErrorBody]):
+    """Default error-response base.
+
+    Subclass with a concrete ``code``, ``error_code``, and (optionally) a static
+    ``message``::
+
+        class UserNotFound(ApiError):
+            code = 404
+            error_code = "user_not_found"
+            message = "No user with that id"
+
+        @api.get("/users/{id}")
+        def get_user(request, id: int) -> UserOut | UserNotFound:
+            if not found:
+                return UserNotFound()              # uses static message
+            return user
+
+    Override the message per call when it needs to be dynamic::
+
+        return UserNotFound(f"No user with id {id}")
+
+    Every subclass that declares an ``error_code`` gets a body model of its own
+    whose ``code`` is narrowed to ``Literal["<error_code>"]``, so a generated
+    client can discriminate on it. To extend the body with extra fields, pass a
+    ``body=`` base::
+
+        class RateLimited(ApiError, body=RetryableErrorBody):
+            code = 429
+            error_code = "rate_limited"
+
+        return RateLimited("Slow down", retry_after=30)
+
+    To use a completely different error body shape, skip ``ApiError`` and
+    subclass :class:`~hattori.APIReturn` directly::
+
+        class MyError(APIReturn[MyErrorShape]):
+            code: ClassVar[int]
+            def __init__(self, ...): ...
+    """
+
+    code: ClassVar[int]
+    error_code: ClassVar[str]
+    message: ClassVar[str] = ""
+
+    __hattori_response_body_base__: ClassVar[type[ErrorBody] | None] = None
+
+    def __init_subclass__(
+        cls, *, body: type[ErrorBody] | None = None, **kwargs: Any
+    ) -> None:
+        super().__init_subclass__(**kwargs)
+        if body is not None:
+            cls.__hattori_response_body_base__ = body
+
+    @classmethod
+    def body_schema(cls) -> type[ErrorBody]:
+        """The body model this error answers with.
+
+        A class that declares an ``error_code`` has a body of its own, narrowed
+        to that code. One that declares none, such as an abstract intermediate
+        that just pins ``code``, answers with the body of the nearest class
+        above it that does, and with a plain :class:`ErrorBody` if there is none.
+
+        The body is built the first time it is asked for, from the nearest
+        ``body=`` or else the default body in force then, and is that class's
+        body from then on: everything that has seen it agrees.
+        """
+        for klass in cls.__mro__:
+            if issubclass(klass, ApiError) and "error_code" in vars(klass):
+                body = _narrowed_bodies.get(klass)
+                if body is None:
+                    # Threads that ask together may each build one. The first
+                    # in is the one all of them are handed.
+                    built = narrowed_error_body(klass, klass.error_code)
+                    body = _narrowed_bodies.setdefault(klass, built)
+                return body
+        return ErrorBody
+
+    def __init__(self, message: str | None = None, **body_fields: Any) -> None:
+        body_type = self.body_schema()
+        super().__init__(
+            body_type(
+                code=self.error_code,
+                message=message if message is not None else self.message,
+                **body_fields,
+            )
+        )
 
 
 EnumT = TypeVar("EnumT", bound=Enum)

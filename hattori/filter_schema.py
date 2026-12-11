@@ -103,52 +103,34 @@ class FilterSchema(Schema):
                 f"{field_name}: Annotated[{field_info.annotation}, FilterLookup(['lookup1', 'lookup2', ...])]"
             )
 
-    def _get_field_q_expression(
+    def _resolve_field_config(
         self,
         field_name: str,
         field_info: FieldInfo,
-    ) -> str | list[str] | None:
-        filter_lookup = self._get_filter_lookup(field_name, field_info)
-        if filter_lookup:
-            return filter_lookup.q
+        attr: Literal["q", "expression_connector", "ignore_none"],
+    ) -> Any:
+        lookup = self._get_filter_lookup(field_name, field_info)
+        if lookup is not None:
+            return getattr(lookup, attr)
 
-        # Legacy approach, consider removing in future versions
-        return cast(
-            str | list[str] | None,
-            self._get_from_deprecated_field_extra(field_name, field_info, "q"),
-        )
+        field_extra = field_info.json_schema_extra
+        if not isinstance(field_extra, dict):
+            return None
+        value = field_extra.get(attr, NOT_SET)
 
-    def _get_field_expression_connector(
-        self,
-        field_name: str,
-        field_info: FieldInfo,
-    ) -> ExpressionConnector | None:
-        filter_lookup = self._get_filter_lookup(field_name, field_info)
-        if filter_lookup:
-            return filter_lookup.expression_connector
-
-        # Legacy approach, consider removing in future versions
-        return cast(
-            ExpressionConnector | None,
-            self._get_from_deprecated_field_extra(
-                field_name, field_info, "expression_connector"
-            ),
-        )
-
-    def _get_field_ignore_none(
-        self, field_name: str, field_info: FieldInfo
-    ) -> bool | None:
-        filter_lookup = self._get_filter_lookup(field_name, field_info)
-        if filter_lookup:
-            return filter_lookup.ignore_none
-
-        # Legacy approach, consider removing in future versions
-        return cast(
-            bool | None,
-            self._get_from_deprecated_field_extra(
-                field_name, field_info, "ignore_none"
-            ),
-        )
+        if value is not NOT_SET:
+            warnings.warn(
+                f"Using Pydantic Field with extra keyword arguments ('{attr}') "
+                f"in field {self.__class__.__name__}.{field_name} is deprecated. Please use hattori.FilterLookup instead:\n"
+                f"  from typing import Annotated\n"
+                f"  from hattori import FilterLookup, FilterSchema\n\n"
+                f"  class {self.__class__.__name__}(FilterSchema):\n"
+                f"    {field_name}: Annotated[Optional[...], FilterLookup(q='...', ...)] = None",
+                DeprecationWarning,
+                stacklevel=3,
+            )
+            return value
+        return None
 
     def _resolve_field_expression(
         self, field_name: str, field_value: Any, field_info: FieldInfo
@@ -157,9 +139,9 @@ class FilterSchema(Schema):
         if callable(func):
             return cast(Q, func(field_value))
 
-        q_expression = self._get_field_q_expression(field_name, field_info)
+        q_expression = self._resolve_field_config(field_name, field_info, "q")
         expression_connector = (
-            self._get_field_expression_connector(field_name, field_info)
+            self._resolve_field_config(field_name, field_info, "expression_connector")
             or DEFAULT_FIELD_LEVEL_EXPRESSION_CONNECTOR
         )
 
@@ -198,7 +180,9 @@ class FilterSchema(Schema):
             if class_ignore_none is False:
                 ignore_none = False
             else:
-                field_ignore_none = self._get_field_ignore_none(field_name, field_info)
+                field_ignore_none = self._resolve_field_config(
+                    field_name, field_info, "ignore_none"
+                )
                 if field_ignore_none is not None:
                     ignore_none = field_ignore_none
                 else:
@@ -217,27 +201,3 @@ class FilterSchema(Schema):
             )
 
         return q
-
-    def _get_from_deprecated_field_extra(
-        self, field_name: str, field_info: FieldInfo, attr: str
-    ) -> Any | None:
-        """
-        Backward-compatible shim which looks up filtering parameters in the Field's **extra kwargs.
-        Consider removing this method in favor of FilterLookup annotation class.
-        """
-        field_extra = cast(dict, field_info.json_schema_extra) or {}
-        value = field_extra.get(attr, NOT_SET)
-
-        if value is not NOT_SET:
-            warnings.warn(
-                f"Using Pydantic Field with extra keyword arguments ('{attr}') "
-                f"in field {self.__class__.__name__}.{field_name} is deprecated. Please use hattori.FilterLookup instead:\n"
-                f"  from typing import Annotated\n"
-                f"  from hattori import FilterLookup, FilterSchema\n\n"
-                f"  class {self.__class__.__name__}(FilterSchema):\n"
-                f"    {field_name}: Annotated[Optional[...], FilterLookup(q='...', ...)] = None",
-                DeprecationWarning,
-                stacklevel=4,
-            )
-            return value
-        return None
