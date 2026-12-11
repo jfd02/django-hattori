@@ -2,10 +2,12 @@ import collections.abc
 import inspect
 from collections import Counter
 from collections.abc import Callable, Generator, Iterator
+from functools import partial
 from typing import (
     TYPE_CHECKING,
     Annotated,
     Any,
+    ClassVar,
     TypeAliasType,
     cast,
     get_args,
@@ -35,7 +37,7 @@ from hattori.errors import (
     ValidationErrorContext,
 )
 from hattori.params.models import TModels
-from hattori.responses import APIReturn, dump_model
+from hattori.responses import APIReturn, _core_nodes, _ResponseAdapter, json_default
 from hattori.returns import (
     DeclaredResponse,
     DeclaredResponses,
@@ -159,20 +161,14 @@ class _ParsedAnnotation:
 
 def _find_model_dump_override(schema: Any) -> type | None:
     """The first model in a pydantic core schema that overrides ``model_dump``."""
-    if isinstance(schema, dict):
-        cls = schema.get("cls")
+    for node in _core_nodes(schema):
+        cls = node.get("cls")
         if (
-            schema.get("type") == "model"
+            node["type"] == "model"
             and isinstance(cls, type)
             and getattr(cls, "model_dump", None) is not BaseModel.model_dump
         ):
             return cls
-        schema = list(schema.values())
-    if isinstance(schema, (list, tuple)):
-        for item in schema:
-            found = _find_model_dump_override(item)
-            if found is not None:
-                return found
     return None
 
 
@@ -304,6 +300,10 @@ def _merge_response_schemas(
             continue
         else:
             collected[code] = existing | schema_type
+
+
+class _ResponseSchema(Schema):
+    _body_adapter: ClassVar[_ResponseAdapter | None]
 
 
 class Guard:
@@ -688,11 +688,25 @@ class Guard:
         # dumped through it, so only the fields that type declares go out. An
         # instance of the declared model, or of a subclass, passes validation
         # as is; it is never dumped by its own class.
-        validated_object = response_model.model_validate(
-            {"response": result}, context=ctx
-        )
-
-        result = self._dump_model(validated_object, ctx)
+        adapter = getattr(response_model, "_body_adapter", None)
+        if adapter is None:
+            model = response_model.model_validate({"response": result}, context=ctx)
+            result = self._dump_model(model, ctx)
+        else:
+            value = adapter.validator.validate_python(result, context=ctx)
+            if self.exclude_none and value is None:
+                return self.api.create_response(
+                    request, None, temporal_response=temporal_response
+                )
+            if adapter.direct_json and self.api._renders_default_json():
+                temporal_response.content = self._dump(
+                    adapter.serializer.to_json, value, ctx, "json"
+                )
+                return temporal_response
+            mode = getattr(self.api.renderer, "serialization_mode", "python")
+            result = self._dump(
+                partial(adapter.serializer.to_python, mode=mode), value, ctx, mode
+            )
         return self.api.create_response(
             request, result, temporal_response=temporal_response
         )
@@ -706,30 +720,33 @@ class Guard:
             if stream
             else getattr(self.api.renderer, "serialization_mode", "python")
         )
-        dumped: dict[str, Any] = dump_model(
-            model,
-            mode,
-            # An instance passes validation as is, so a value it holds that
-            # never went through validation (model_construct, or assignment
-            # without validate_assignment) reaches the serializer unchecked.
-            # Pydantic would only warn and write it out whole, fields the
-            # declared type does not have included. Refuse it instead.
+        dump = partial(model.__pydantic_serializer__.to_python, mode=mode)
+        # Excluding None can omit the wrapper field itself.
+        return self._dump(dump, model, ctx, mode).get("response")
+
+    def _dump(
+        self, dump: Callable[..., Any], value: Any, ctx: dict[str, Any], mode: str
+    ) -> Any:
+        return dump(
+            value,
+            # Refuse values that bypassed validation (e.g. model_construct).
+            # A serializer warning could otherwise expose undeclared fields.
             warnings="error",
+            fallback=json_default if mode == "json" else None,
             context=ctx,
             by_alias=self.by_alias,
             exclude_unset=self.exclude_unset,
             exclude_defaults=self.exclude_defaults,
             exclude_none=self.exclude_none,
         )
-        # The exclusions are for what the response holds. A response that is
-        # itself None is left out with them, and is still the response.
-        return dumped.get("response")
 
     def _create_response_model(self, response_param: Any) -> type[Schema] | None:
         if response_param is None:
             return None
         attrs = {"__annotations__": {"response": response_param}}
-        model: type[Schema] = type("HattoriResponseSchema", (Schema,), attrs)
+        model: type[_ResponseSchema] = type(
+            "HattoriResponseSchema", (_ResponseSchema,), attrs
+        )
         # Responses are dumped by the declared type's pydantic serializer, which
         # never calls model_dump. Refuse an override rather than ignore it.
         overriding = _find_model_dump_override(model.__pydantic_core_schema__)
@@ -741,6 +758,7 @@ class Guard:
                 f"would be ignored. Use @model_serializer or Field(exclude=True) "
                 f"to shape the output instead."
             )
+        model._body_adapter = _ResponseAdapter.from_model(model)
         return model
 
 

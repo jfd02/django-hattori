@@ -1,3 +1,6 @@
+import pytest
+from pydantic import model_validator
+
 from hattori import APIReturn, Field, HattoriAPI, Schema
 from hattori.testing import TestClient
 
@@ -5,6 +8,14 @@ from hattori.testing import TestClient
 class UserOut(Schema):
     id: int
     name: str
+
+    @model_validator(mode="after")
+    def validated(self):
+        self.record_validation()
+        return self
+
+    def record_validation(self):
+        pass
 
 
 class UserOutSub(UserOut):
@@ -74,18 +85,18 @@ def status_code_groups(request, code: int) -> UserOut | Created | Redirect:
 
 
 @api.get("/status_model_instance")
-def status_model_instance(request) -> UserOut:
-    return UserOut(id=1, name="John")
+def status_model_instance(request) -> Created:
+    return Created(UserOut.model_construct(id=1, name="John"))
 
 
 @api.get("/model_instance")
 def model_instance(request) -> UserOut:
-    return UserOut(id=1, name="John")
+    return UserOut.model_construct(id=1, name="John")
 
 
 @api.get("/model_subclass")
 def model_subclass(request) -> UserOut:
-    return UserOutSub(id=1, name="John", extra="bonus")
+    return UserOutSub.model_construct(id=1, name="John", extra="bonus")
 
 
 @api.get("/dict_result")
@@ -97,7 +108,7 @@ def dict_result(request) -> UserOut:
 def union_response(request, q: int) -> int | UserOut | BadRequest:
     if q == 0:
         return 1
-    return UserOut(id=1, name="John")
+    return UserOut.model_construct(id=1, name="John")
 
 
 @api.get("/list_response")
@@ -156,81 +167,34 @@ class TestStatusBasic:
 
     def test_status_wrapping_model_instance(self):
         response = client.get("/status_model_instance")
-        assert response.status_code == 200
+        assert response.status_code == 201
         assert response.json() == {"id": 1, "name": "John"}
 
 
-class _ValidateTracker:
-    """Tracks calls to Schema.model_validate without breaking it."""
+@pytest.mark.parametrize(
+    ("path", "status"),
+    [
+        ("/model_instance", 200),
+        ("/model_subclass", 200),
+        ("/dict_result", 200),
+        ("/union_response?q=1", 200),
+        ("/list_response", 200),
+        ("/status_model_instance", 201),
+    ],
+)
+def test_response_runs_declared_model_validation_once(path, status, monkeypatch):
+    validated = []
+    monkeypatch.setattr(
+        UserOut, "record_validation", lambda self: validated.append(self.id)
+    )
+    response = client.get(path)
+    assert response.status_code == status
+    user = {"id": 1, "name": "John"}
+    assert response.json() == ([user] if path == "/list_response" else user)
+    assert validated == [1]
 
-    def __init__(self):
-        self.call_count = 0
-        self._original_func = Schema.model_validate.__func__  # type: ignore
 
-    def __enter__(self):
-        tracker = self
-        original = self._original_func
-
-        @classmethod  # type: ignore
-        def tracked_validate(cls, *args, **kwargs):
-            tracker.call_count += 1
-            return original(cls, *args, **kwargs)
-
-        Schema.model_validate = tracked_validate  # type: ignore
-        return self
-
-    def __exit__(self, *exc):
-        if "model_validate" in Schema.__dict__:
-            del Schema.model_validate
-
-
-class TestResponseValidation:
-    """Every return value is validated against the declared type, whatever its form."""
-
-    def test_model_instance_is_validated(self):
-        with _ValidateTracker() as t:
-            response = client.get("/model_instance")
-            assert response.status_code == 200
-            assert response.json() == {"id": 1, "name": "John"}
-            assert t.call_count == 1
-
-    def test_subclass_is_validated(self):
-        with _ValidateTracker() as t:
-            response = client.get("/model_subclass")
-            assert response.status_code == 200
-            # Dumped as the declared UserOut: the subclass's own field stays out.
-            assert response.json() == {"id": 1, "name": "John"}
-            assert t.call_count == 1
-
-    def test_dict_is_validated(self):
-        with _ValidateTracker() as t:
-            response = client.get("/dict_result")
-            assert response.status_code == 200
-            assert response.json() == {"id": 1, "name": "John"}
-            assert t.call_count == 1
-
-    def test_union_is_validated(self):
-        with _ValidateTracker() as t:
-            response = client.get("/union_response?q=1")
-            assert response.status_code == 200
-            assert response.json() == {"id": 1, "name": "John"}
-            assert t.call_count == 1
-
-    def test_list_is_validated(self):
-        with _ValidateTracker() as t:
-            response = client.get("/list_response")
-            assert response.status_code == 200
-            assert response.json() == [{"id": 1, "name": "John"}]
-            assert t.call_count == 1
-
-    def test_by_alias_serialization(self):
-        response = client.get("/by_alias_response")
-        assert response.status_code == 200
-        assert response.json() == {"userName": "Alice"}
-
-    def test_status_wrapping_model_is_validated(self):
-        with _ValidateTracker() as t:
-            response = client.get("/status_model_instance")
-            assert response.status_code == 200
-            assert response.json() == {"id": 1, "name": "John"}
-            assert t.call_count == 1
+def test_by_alias_serialization():
+    response = client.get("/by_alias_response")
+    assert response.status_code == 200
+    assert response.json() == {"userName": "Alice"}
