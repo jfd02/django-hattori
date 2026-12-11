@@ -1,7 +1,7 @@
+import json
 from pathlib import Path
 from typing import Any
 
-import orjson
 from django.core.management.base import BaseCommand, CommandError, CommandParser
 from django.urls import Resolver404
 from django.urls.base import resolve
@@ -9,7 +9,7 @@ from django.utils.module_loading import import_string
 
 from hattori.main import HattoriAPI
 from hattori.management.utils import command_docstring
-from hattori.responses import JSON_OPT, json_default
+from hattori.responses import json_dumps, json_loads
 
 
 class Command(BaseCommand):
@@ -84,12 +84,17 @@ class Command(BaseCommand):
     def handle(self, *args: Any, **options: Any) -> None:
         api = self._get_api_instance(options["api"])
         schema = api.get_openapi_schema()
-        opt = JSON_OPT
-        if options["indent"]:
-            opt |= orjson.OPT_INDENT_2
-        if options["sort_keys"]:
-            opt |= orjson.OPT_SORT_KEYS
-        result = orjson.dumps(schema, default=json_default, option=opt)
+        result = json_dumps(schema)
+        if options["indent"] or options["sort_keys"]:
+            # Laid out by the standard library, which can sort keys. Read back,
+            # the schema holds only JSON values, encoded as an API serves them.
+            result = json.dumps(
+                json_loads(result),
+                indent=2 if options["indent"] else None,
+                separators=None if options["indent"] else (",", ":"),
+                sort_keys=options["sort_keys"],
+                ensure_ascii=False,
+            ).encode()
 
         if options["output"]:
             Path(options["output"]).write_bytes(result)

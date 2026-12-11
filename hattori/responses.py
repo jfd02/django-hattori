@@ -1,11 +1,9 @@
-from dataclasses import fields, is_dataclass
 from datetime import timedelta
 from decimal import Decimal
 from functools import partial
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
 from typing import Any, ClassVar, Generic, TypeVar, get_args, get_origin
 
-import orjson
 import pydantic_core
 from django.http import HttpResponse
 from django.utils.duration import duration_iso_string
@@ -26,10 +24,7 @@ __all__ = [
     "json_default",
     "json_dumps",
     "json_loads",
-    "JSON_OPT",
 ]
-
-JSON_OPT = orjson.OPT_UTC_Z | orjson.OPT_NON_STR_KEYS
 
 T = TypeVar("T")
 
@@ -159,71 +154,20 @@ def dump_model(model: BaseModel, mode: str, **options: Any) -> Any:
 
 def json_dumps(data: Any) -> bytes:
     try:
-        return orjson.dumps(data, default=json_default, option=JSON_OPT)
-    except TypeError as exc:
-        if str(exc) not in {
-            "Integer exceeds 64-bit range",
-            "Dict integer key must be within 64-bit range",
-        }:
-            raise
-        # JSON Schema integers and Python ints have no 64-bit limit. Retain
-        # orjson's encoding for other values, using raw JSON only for large ints.
-        return orjson.dumps(
-            _preserve_large_integers(data),
-            default=lambda obj: _preserve_large_integers(json_default(obj)),
-            option=JSON_OPT,
+        # A model is written by field name, as json_default dumps one; NaN
+        # and infinity, which JSON cannot spell, are written as null.
+        return pydantic_core.to_json(
+            data, by_alias=False, inf_nan_mode="null", fallback=json_default
         )
-
-
-def _preserve_large_integers(data: Any) -> Any:
-    if isinstance(data, int) and not -(2**63) <= data < 2**64:
-        return orjson.Fragment(str(int(data)).encode())
-    if isinstance(data, dict):
-        return {
-            str(int(key))
-            if isinstance(key, int) and not -(2**63) <= key < 2**64
-            else key: _preserve_large_integers(value)
-            for key, value in data.items()
-        }
-    if isinstance(data, (list, tuple)):
-        return [_preserve_large_integers(value) for value in data]
-    if is_dataclass(data) and not isinstance(data, type):
-        return {
-            field.name: _preserve_large_integers(getattr(data, field.name))
-            for field in fields(data)
-            if not field.name.startswith("_")
-        }
-    return data
+    except pydantic_core.PydanticSerializationError as exc:
+        # The TypeError json.dumps raises for a value it cannot encode.
+        raise TypeError(str(exc)) from exc
 
 
 def json_loads(data: Any) -> Any:
-    """``data`` read as JSON, every integer in it whole.
-
-    orjson reads an integer beyond 64 bits as the nearest float, so
-    18446744073709551617 would arrive as 1.8446744073709552e19. A body that
-    may hold one is read by pydantic's parser instead, which keeps it whole.
-    """
+    """``data`` read as JSON, every integer in it whole."""
     raw = data.encode() if isinstance(data, str) else bytes(data)
-    if _may_hold_large_integer(raw):
-        return pydantic_core.from_json(raw, allow_inf_nan=False)
-    return orjson.loads(raw)
-
-
-# Each digit read as "0", a "." as itself and anything else as a space, so
-# that a number's integer part shows as a run of zeros after a space while
-# its fraction's digits follow a ".". 19 digits is the shortest an integer
-# beyond 64 bits can be written in: -9223372036854775809.
-_DIGIT_RUNS = bytes(
-    ord("0") if byte in b"0123456789" else byte if byte == ord(".") else ord(" ")
-    for byte in range(256)
-)
-_LARGE_INTEGER = b" " + b"0" * 19
-
-
-def _may_hold_large_integer(raw: bytes) -> bool:
-    # Digit runs in strings count too: reading such a body the slower way
-    # costs only time.
-    return _LARGE_INTEGER in b" " + raw.translate(_DIGIT_RUNS)
+    return pydantic_core.from_json(raw, allow_inf_nan=False)
 
 
 class JsonResponse(HttpResponse):
