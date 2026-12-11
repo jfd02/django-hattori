@@ -21,8 +21,8 @@ from hattori.errors import (
     ConfigError,
     ValidationError,
     ValidationErrorContext,
-    set_default_exc_handlers,
 )
+from hattori.exception_handlers import set_default_exc_handlers
 from hattori.openapi import get_schema
 from hattori.openapi.docs import DocsBase, Swagger
 from hattori.openapi.schema import OpenAPISchema, get_operation_id
