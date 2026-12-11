@@ -1,3 +1,4 @@
+from collections.abc import Iterator
 from datetime import timedelta
 from decimal import Decimal
 from functools import partial
@@ -9,7 +10,7 @@ from django.http import HttpResponse
 from django.utils.duration import duration_iso_string
 from django.utils.functional import Promise
 from pydantic import AnyUrl, BaseModel
-from pydantic_core import Url
+from pydantic_core import SchemaSerializer, SchemaValidator, Url, core_schema
 
 from hattori.schema import pydantic_version
 
@@ -120,6 +121,104 @@ class NoContent(APIReturn[None]):
 
     def __init__(self) -> None:
         super().__init__(None)
+
+
+def _core_nodes(schema: Any) -> Iterator[dict[str, Any]]:
+    if isinstance(schema, dict):
+        is_node = isinstance(schema.get("type"), str)
+        if is_node:
+            yield schema
+        for key, child in schema.items():
+            if not is_node or key not in ("metadata", "default", "config", "expected"):
+                yield from _core_nodes(child)
+    elif isinstance(schema, (list, tuple)):
+        for child in schema:
+            yield from _core_nodes(child)
+
+
+def _can_dump_json(schema: Any) -> bool:
+    # A nested model can select its own NaN encoding, even under a serializer
+    # configured for null. An untyped field can hold such a model at runtime.
+    for node in _core_nodes(schema):
+        config = node.get("config", {})
+        keys = node.get("keys_schema", {})
+        if (
+            config.get("ser_json_inf_nan", "null") != "null"
+            or config.get("extra_fields_behavior") == "allow"
+            or config.get("polymorphic_serialization")
+            or node.get("extra_behavior") == "allow"
+            or node["type"] in ("any", "is-instance")
+            or (
+                node["type"] == "dict"
+                and (
+                    keys.get("type") not in ("str", "int")
+                    or "serialization" in keys
+                    or "values_schema" not in node
+                )
+            )
+            or (
+                node["type"] in ("function-wrap", "function-plain")
+                and "function" in node
+                and callable(node["function"])
+                and "return_schema" not in node
+            )
+        ):
+            return False
+        # Dumping to a dict used to collapse aliases with the same wire name.
+        # Writing both keys directly would also expose the shadowed value.
+        if node["type"] in ("model-fields", "typed-dict", "dataclass-args"):
+            fields = node["fields"]
+            entries = (
+                fields.items()
+                if isinstance(fields, dict)
+                else ((f["name"], f) for f in fields)
+            )
+            names = [field.get("serialization_alias", name) for name, field in entries]
+            names.extend(
+                f.get("alias", f["property_name"])
+                for f in node.get("computed_fields", ())
+            )
+            if len(names) != len(set(names)):
+                return False
+    return True
+
+
+def _validate_response(
+    value: Any, handler: core_schema.ValidatorFunctionWrapHandler
+) -> Any:
+    # Keep the location of response validation errors, including custom errors.
+    return handler(value, "response")
+
+
+class _ResponseAdapter:
+    def __init__(self, schema: core_schema.CoreSchema, title: str) -> None:
+        self.validator = SchemaValidator(
+            core_schema.no_info_wrap_validator_function(_validate_response, schema),
+            config={"title": title},
+        )
+        self.serializer = SchemaSerializer(schema, config={"ser_json_inf_nan": "null"})
+        self.direct_json = _can_dump_json(schema)
+
+    @classmethod
+    def from_model(cls, model: type[BaseModel]) -> _ResponseAdapter | None:
+        # Use the field schema Pydantic already built, including its resolved
+        # annotations, custom type hooks and recursive definitions.
+        schema: Any = model.__pydantic_core_schema__
+        if not isinstance(schema, dict):
+            return None  # An unresolved forward reference defers the wrapper build.
+        wrapper = schema["schema"] if schema["type"] == "definitions" else schema
+        field = wrapper["schema"]["fields"]["response"]
+        body = field["schema"]
+        if field.keys() - {"type", "schema", "metadata"} or body["type"] == "default":
+            # Aliases, defaults and exclusion rules can apply to the wrapper
+            # field itself. Only its model can apply those rules.
+            return None
+        if schema["type"] == "definitions":
+            body = core_schema.definitions_schema(body, schema["definitions"])
+        if any(node["type"] == "with-info" for node in _core_nodes(body)):
+            # A validator can read the enclosing field's name and sibling data.
+            return None
+        return cls(body, model.__name__)
 
 
 def json_default(obj: Any) -> Any:

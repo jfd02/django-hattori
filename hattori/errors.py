@@ -2,7 +2,7 @@ import logging
 import traceback
 from copy import deepcopy
 from dataclasses import replace
-from functools import partial
+from functools import lru_cache, partial
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -28,7 +28,7 @@ from django.http import Http404, HttpRequest, HttpResponse
 from django.http.multipartparser import MultiPartParserError
 from django.utils.log import log_response
 
-from hattori.responses import APIReturn, dump_model
+from hattori.responses import APIReturn, _can_dump_json, dump_model, json_default
 
 if TYPE_CHECKING:
     from hattori import HattoriAPI  # pragma: no cover
@@ -551,12 +551,37 @@ def error_body_by_alias(model: type[pydantic.BaseModel]) -> bool:
     return bool(model.model_config.get("serialize_by_alias"))
 
 
+@lru_cache(maxsize=32)
+def _direct_error_json(model: type[pydantic.BaseModel]) -> bool:
+    return model.model_dump is pydantic.BaseModel.model_dump and _can_dump_json(
+        model.__pydantic_core_schema__
+    )
+
+
 def _error_body_response(
     request: HttpRequest, api: HattoriAPI, body: pydantic.BaseModel, status: int
 ) -> HttpResponse:
     # In JSON mode whatever the renderer, which is what the schema that
     # documents the body describes.
-    data = dump_model(body, "json", by_alias=error_body_by_alias(type(body)))
+    model = type(body)
+    by_alias = error_body_by_alias(model)
+    if api._renders_default_json():
+        if type(body) is ValidationErrorResponse:
+            # Error details allow arbitrary extra context. Most have none.
+            direct_json = all(
+                isinstance(detail, ValidationErrorDetail) and not detail.model_extra
+                for detail in body.detail
+            )
+        else:
+            direct_json = _direct_error_json(model)
+        if direct_json:
+            content = body.__pydantic_serializer__.to_json(
+                body, by_alias=by_alias, fallback=json_default
+            )
+            return HttpResponse(
+                content, status=status, content_type=api.get_content_type()
+            )
+    data = dump_model(body, "json", by_alias=by_alias)
     return api.create_response(request, data, status=status)
 
 

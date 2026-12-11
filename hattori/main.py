@@ -389,6 +389,16 @@ class HattoriAPI(_HTTPMethodDecorators):
             raise ConfigError(error)
         return reverse(f"{self.urls_namespace}:{name}", kwargs=path_params)
 
+    def _renders_default_json(self) -> bool:
+        # A custom renderer or create_response hook must still see the data.
+        return (
+            type(self.renderer) is JSONRenderer
+            and self.renderer.serialization_mode == "json"
+            and "render" not in vars(self.renderer)
+            and type(self).create_response is HattoriAPI.create_response
+            and "create_response" not in vars(self)
+        )
+
     def create_response(
         self,
         request: HttpRequest,
