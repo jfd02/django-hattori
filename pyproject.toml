@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "django-hattori"
-version = "1.5.3"
+version = "1.6.0"
 description = "Fast Django REST framework"
 readme = "README.md"
 requires-python = ">=3.14"
