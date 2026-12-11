@@ -64,3 +64,56 @@ def test_router_defaults(oparg, retdict, assertone, asserttwo):
 
     assert client.get("/test1").json() == assertone
     assert client.get("/test2").json() == asserttwo
+
+
+def test_custom_router_registration_hooks():
+    class CustomRouter(Router):
+        def api_operation(self, methods, path, **options):
+            assert options["include_in_schema"] is True
+            options["tags"] = ["custom"]
+            return super().api_operation(methods, path, **options)
+
+        def add_api_operation(self, path, methods, view_func, **options):
+            assert options["deprecated"] is None
+            options["url_name"] = "custom_url"
+            return super().add_api_operation(path, methods, view_func, **options)
+
+    router = CustomRouter()
+    api = HattoriAPI(default_router=router)
+
+    @api.get("/custom")
+    def endpoint(request) -> bool:
+        return True
+
+    (operation,) = router.path_operations["/custom"].operations
+    assert operation.tags == ["custom"]
+    assert operation.url_name == "custom_url"
+
+
+@pytest.mark.parametrize("hook_name", ["api_operation", "add_api_operation"])
+def test_decorators_call_wrapped_router_hook(monkeypatch, hook_name):
+    original = getattr(Router, hook_name)
+    calls = []
+
+    def wrapped(router, *args, **kwargs):
+        calls.append(router)
+        return original(router, *args, **kwargs)
+
+    monkeypatch.setattr(Router, hook_name, wrapped)
+    api = HattoriAPI()
+
+    @api.post("/wrapped")
+    def endpoint(request) -> bool:
+        return True
+
+    assert calls == [api.default_router]
+
+
+def test_unknown_operation_option_fails_at_declaration():
+    router = Router()
+    api = HattoriAPI(default_router=router)
+    with pytest.raises(
+        TypeError, match="unexpected keyword argument 'exclude_default'"
+    ):
+        api.get("/typo", exclude_default=True)
+    assert not router.path_operations

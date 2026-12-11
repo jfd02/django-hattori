@@ -2,13 +2,15 @@ import collections.abc
 import inspect
 from collections import Counter
 from collections.abc import Callable, Generator, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import (
     TYPE_CHECKING,
     Annotated,
     Any,
     TypeAliasType,
+    TypedDict,
+    Unpack,
     cast,
     get_args,
     get_origin,
@@ -730,6 +732,41 @@ class Guard:
         return model
 
 
+class _OperationKwargs(TypedDict, total=False):
+    auth: Any
+    permissions: Any
+    operation_id: str | None
+    summary: str | None
+    description: str | None
+    tags: list[str] | None
+    deprecated: bool | None
+    by_alias: bool | None
+    exclude_unset: bool | None
+    exclude_defaults: bool | None
+    exclude_none: bool | None
+    url_name: str | None
+    include_in_schema: bool
+    openapi_extra: dict[str, Any] | None
+
+
+@dataclass(frozen=True, kw_only=True)
+class _OperationOptions:
+    auth: Any = NOT_SET
+    permissions: Any = NOT_SET
+    operation_id: str | None = None
+    summary: str | None = None
+    description: str | None = None
+    tags: list[str] | None = None
+    deprecated: bool | None = None
+    by_alias: bool | None = None
+    exclude_unset: bool | None = None
+    exclude_defaults: bool | None = None
+    exclude_none: bool | None = None
+    url_name: str | None = None
+    include_in_schema: bool = True
+    openapi_extra: dict[str, Any] | None = None
+
+
 class Operation(Guard):
     def __init__(
         self,
@@ -737,37 +774,20 @@ class Operation(Guard):
         methods: list[str],
         view_func: Callable[..., Any],
         *,
-        auth: collections.abc.Sequence[Callable[..., Any]]
-        | Callable[..., Any]
-        | NOT_SET_TYPE
-        | None = NOT_SET,
-        permissions: collections.abc.Sequence[Any]
-        | Any
-        | NOT_SET_TYPE
-        | None = NOT_SET,
-        operation_id: str | None = None,
-        summary: str | None = None,
-        description: str | None = None,
-        tags: list[str] | None = None,
-        deprecated: bool | None = None,
-        by_alias: bool | None = None,
-        exclude_unset: bool | None = None,
-        exclude_defaults: bool | None = None,
-        exclude_none: bool | None = None,
-        include_in_schema: bool = True,
-        url_name: str | None = None,
-        openapi_extra: dict[str, Any] | None = None,
+        _options: _OperationOptions = _OperationOptions(),
+        **overrides: Unpack[_OperationKwargs],
     ) -> None:
+        options = replace(_options, **overrides) if overrides else _options
         self.is_async = False
         self.path: str = path
         self.methods: list[str] = methods
         self.view_func: Callable[..., Any] = view_func
-        if url_name is not None:
-            self.url_name = url_name
+        if options.url_name is not None:
+            self.url_name = options.url_name
 
         # Refused before the view is read: reading its return type settles the
         # bodies of the errors it names.
-        validate_permissions(permissions)
+        validate_permissions(options.permissions)
 
         self.signature = ViewSignature(self.path, self.view_func)
         self.models: TModels = self.signature.models
@@ -779,14 +799,14 @@ class Operation(Guard):
         self._stream_status: int | None = parsed.stream_status
 
         super().__init__(
-            auth=auth,
-            permissions=permissions,
+            auth=options.auth,
+            permissions=options.permissions,
             csrf_exempt=getattr(view_func, "csrf_exempt", False),
             responses=parsed.responses,
-            by_alias=by_alias or False,
-            exclude_unset=exclude_unset or False,
-            exclude_defaults=exclude_defaults or False,
-            exclude_none=exclude_none or False,
+            by_alias=options.by_alias or False,
+            exclude_unset=options.exclude_unset or False,
+            exclude_defaults=options.exclude_defaults or False,
+            exclude_none=options.exclude_none or False,
         )
 
         if need_to_fix_request_files(methods, self.models):
@@ -796,13 +816,15 @@ class Operation(Guard):
                 f"Please add '{FIX_MIDDLEWARE_PATH}' to settings.MIDDLEWARE"
             )
 
-        self.operation_id = operation_id
-        self.summary = summary or self.view_func.__name__.title().replace("_", " ")
-        self.description = description or self.signature.docstring
-        self.tags = tags
-        self.deprecated = deprecated
-        self.include_in_schema = include_in_schema
-        self.openapi_extra = openapi_extra
+        self.operation_id = options.operation_id
+        self.summary = options.summary or self.view_func.__name__.title().replace(
+            "_", " "
+        )
+        self.description = options.description or self.signature.docstring
+        self.tags = options.tags
+        self.deprecated = options.deprecated
+        self.include_in_schema = options.include_in_schema
+        self.openapi_extra = options.openapi_extra
 
         if hasattr(view_func, "_hattori_contribute_to_operation"):
             # Allow 3rd party code to contribute to the operation behavior
@@ -1126,27 +1148,18 @@ class PathView:
         path: str,
         methods: list[str],
         view_func: Callable[..., Any],
-        *,
-        auth: collections.abc.Sequence[Callable[..., Any]]
-        | Callable[..., Any]
-        | NOT_SET_TYPE
-        | None = NOT_SET,
-        permissions: collections.abc.Sequence[Any]
-        | Any
-        | NOT_SET_TYPE
-        | None = NOT_SET,
-        operation_id: str | None = None,
-        summary: str | None = None,
-        description: str | None = None,
-        tags: list[str] | None = None,
-        deprecated: bool | None = None,
-        by_alias: bool | None = None,
-        exclude_unset: bool | None = None,
-        exclude_defaults: bool | None = None,
-        exclude_none: bool | None = None,
-        url_name: str | None = None,
-        include_in_schema: bool = True,
-        openapi_extra: dict[str, Any] | None = None,
+        **options: Unpack[_OperationKwargs],
+    ) -> Operation:
+        return self._add_operation(
+            path, methods, view_func, _OperationOptions(**options)
+        )
+
+    def _add_operation(
+        self,
+        path: str,
+        methods: list[str],
+        view_func: Callable[..., Any],
+        options: _OperationOptions,
     ) -> Operation:
         # Django names a request's method in capitals, whatever case it is
         # declared in here.
@@ -1157,33 +1170,15 @@ class PathView:
                 f"Duplicate method(s) {sorted(duplicate_methods)} for path '{path}'"
             )
 
-        if url_name:
-            self.url_name = url_name
+        if options.url_name:
+            self.url_name = options.url_name
 
         OperationClass = Operation
         if is_async_callable(view_func) or inspect.isasyncgenfunction(view_func):
             self.is_async = True
             OperationClass = AsyncOperation
 
-        operation = OperationClass(
-            path,
-            methods,
-            view_func,
-            auth=auth,
-            permissions=permissions,
-            operation_id=operation_id,
-            summary=summary,
-            description=description,
-            tags=tags,
-            deprecated=deprecated,
-            by_alias=by_alias,
-            exclude_unset=exclude_unset,
-            exclude_defaults=exclude_defaults,
-            exclude_none=exclude_none,
-            include_in_schema=include_in_schema,
-            url_name=url_name,
-            openapi_extra=openapi_extra,
-        )
+        operation = OperationClass(path, methods, view_func, _options=options)
 
         self.operations.append(operation)
         for method in methods:
