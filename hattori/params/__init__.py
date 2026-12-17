@@ -1,8 +1,7 @@
 import re
-from collections.abc import Callable
 from typing import TYPE_CHECKING, Annotated, Any, TypeVar
 
-from hattori.params import functions as param_functions
+from hattori.params import models
 
 __all__ = [
     "Body",
@@ -23,31 +22,18 @@ __all__ = [
 ]
 
 
-class ParamShortcut:
-    def __init__(self, base_func: Callable[..., Any]) -> None:
-        self._base_func = base_func
-
-    def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        return self._base_func(*args, **kwargs)
-
-    def __getitem__(self, args: Any) -> Any:
-        if isinstance(args, tuple):
-            return Annotated[args[0], self._base_func(**args[1])]
-        return Annotated[args, self._base_func()]
-
-
-if TYPE_CHECKING:  # pragma: nocover
-    # mypy cheats
+if TYPE_CHECKING:
+    # A view receives the value T. The Ex spelling also accepts an options
+    # expression as metadata, which type checkers allow on Annotated.
     T = TypeVar("T")
-    Body = Annotated[T, param_functions.Body()]
-    Cookie = Annotated[T, param_functions.Cookie()]
-    File = Annotated[T, param_functions.File()]
-    Form = Annotated[T, param_functions.Form()]
-    Header = Annotated[T, param_functions.Header()]
-    Path = Annotated[T, param_functions.Path()]
-    Query = Annotated[T, param_functions.Query()]
-    # mypy does not like to extend already annotated params
-    # with extra annotation (so need to cheat with these XXX-Ex types):
+    Body = Annotated[T, models.Body()]
+    Cookie = Annotated[T, models.Cookie()]
+    File = Annotated[T, models.File()]
+    Form = Annotated[T, models.Form()]
+    Header = Annotated[T, models.Header()]
+    Path = Annotated[T, models.Path()]
+    Query = Annotated[T, models.Query()]
+
     from typing import Annotated as BodyEx
     from typing import Annotated as CookieEx
     from typing import Annotated as FileEx
@@ -56,22 +42,13 @@ if TYPE_CHECKING:  # pragma: nocover
     from typing import Annotated as PathEx
     from typing import Annotated as QueryEx
 else:
-    Body = ParamShortcut(param_functions.Body)
-    Cookie = ParamShortcut(param_functions.Cookie)
-    File = ParamShortcut(param_functions.File)
-    Form = ParamShortcut(param_functions.Form)
-    Header = ParamShortcut(param_functions.Header)
-    Path = ParamShortcut(param_functions.Path)
-    Query = ParamShortcut(param_functions.Query)
-    # mypy does not like to extend already annotated params
-    # with extra annotation (so need to cheat with these XXX-Ex types):
-    BodyEx = Body
-    CookieEx = Cookie
-    FileEx = File
-    FormEx = Form
-    HeaderEx = Header
-    PathEx = Path
-    QueryEx = Query
+    Body = BodyEx = models.Body
+    Cookie = CookieEx = models.Cookie
+    File = FileEx = models.File
+    Form = FormEx = models.Form
+    Header = HeaderEx = models.Header
+    Path = PathEx = models.Path
+    Query = QueryEx = models.Query
 
 
 def P(

@@ -13,6 +13,9 @@ from hattori import (
     BodyEx,
     HattoriAPI,
     P,
+    PatchDict,
+    Query,
+    QueryEx,
     Schema,
 )
 from hattori.params import functions as param_functions
@@ -119,3 +122,15 @@ def param_factory_keywords() -> None:
     P(validation_alias="count")
     param_functions.Query(explode="no")  # type: ignore[arg-type]
     P(min_length="short")  # type: ignore[arg-type]
+
+
+def parameter_types(
+    body: PatchDict[Payload],
+    ids: Query[list[int]],
+    limit: QueryEx[int, P(gt=0)],
+    offset: int = param_functions.Query(0, ge=0),
+) -> None:
+    assert_type(ids, list[int])
+    assert_type(limit, int)
+    assert_type(offset, int)
+    body.update({"x": 1})

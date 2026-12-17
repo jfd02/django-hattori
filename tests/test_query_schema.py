@@ -5,7 +5,7 @@ from enum import IntEnum
 import pytest
 from pydantic import BaseModel, Field
 
-from hattori import HattoriAPI, Query, Schema
+from hattori import HattoriAPI, P, Query, QueryEx, Schema
 from hattori.testing.client import TestClient
 
 PY_310 = sys.version_info >= (3, 10)
@@ -520,3 +520,60 @@ def test_nullable_schema_fields_are_not_required_in_the_spec():
     assert required_params("/api/required") == {"x": True, "y": False}
     assert required_params("/api/declared-required") == {"x": True, "y": False}
     assert required_params("/api/nested") == {"x": False, "z": False}
+
+
+def test_nested_alias_with_record_separator_is_one_query_key():
+    class Filters(Schema):
+        count: int = Field(alias="item\x1ecount")
+
+    api = HattoriAPI()
+
+    @api.get("/counts")
+    def counts(request, filters: Query[Filters]) -> int:
+        return filters.count
+
+    client = TestClient(api)
+    assert client.get("/counts?item%1Ecount=2").json() == 2
+    error = client.get("/counts?item%1Ecount=bad")
+    assert error.status_code == 422
+    assert error.json()["detail"][0]["loc"] == ["query", "item\x1ecount"]
+    params = api.get_openapi_schema()["paths"]["/api/counts"]["get"]["parameters"]
+    assert [p["name"] for p in params] == ["item\x1ecount"]
+
+
+def test_query_subclass_keeps_its_request_source():
+    class PageSize(Query):
+        pass
+
+    api = HattoriAPI()
+
+    @api.get("/items")
+    def items(request, size: int = PageSize(..., ge=1)) -> int:
+        return size
+
+    client = TestClient(api)
+    assert client.get("/items?size=3").json() == 3
+    assert client.get("/items?size=0").json()["detail"][0]["loc"] == ["query", "size"]
+    params = api.get_openapi_schema()["paths"]["/api/items"]["get"]["parameters"]
+    assert params[0]["in"] == "query"
+
+
+def test_query_declarations_share_alias_and_list_handling():
+    api = HattoriAPI()
+
+    @api.get("/items")
+    def items(
+        request,
+        ids: QueryEx[list[int], P(alias="id", explode=False)],
+        counts: Query[list[int]],
+        size: int = Query(10, alias="limit", gt=0),
+    ) -> list[int]:
+        return [*ids, *counts, size]
+
+    client = TestClient(api)
+    assert client.get("/items?id=1,2&counts=3&counts=4").json() == [1, 2, 3, 4, 10]
+    assert client.get("/items?id=1&counts=2&limit=0").status_code == 422
+    params = api.get_openapi_schema()["paths"]["/api/items"]["get"]["parameters"]
+    assert [p["name"] for p in params] == ["id", "counts", "limit"]
+    assert params[0]["explode"] is False
+    assert "explode" not in params[1]

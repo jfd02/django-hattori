@@ -519,6 +519,34 @@ A `GET` route also answers `HEAD`: the endpoint runs and the body is not sent. A
 
 Two cases are left to Django: a path under the API that matches no route gets its 404 (shaped by `handler404`), and an exception no handler answers is re-raised outside `DEBUG`, so Django reports it. Register `@api.exception_handler(Exception)` to answer the latter yourself.
 
+## Custom authentication schemes in OpenAPI
+
+`AuthBase` reads the standard security scheme fields from `openapi_type`,
+`openapi_description`, `openapi_scheme`, `openapi_bearerFormat`, `openapi_name`,
+`openapi_in`, `openapi_flows` and `openapi_openIdConnectUrl`. Other attributes
+with the `openapi_` prefix are ignored. To add an extension, override
+`get_security_schema()` on your auth class.
+
+```python
+def get_security_schema(self):
+    scheme = super().get_security_schema()
+    scheme["x-audience"] = "users"
+    return scheme
+```
+
+## Decimals in JSON
+
+Send a `Decimal` field as a quoted string, including for whole amounts.
+For example, send `{"price": "19.90", "count": 2}` when `price` is a
+`Decimal` and `count` is an `int`. A JSON number such as `19.90` can lose
+precision before validation. Hattori returns HTTP 422 for numeric inputs
+to decimal fields, including in nested objects and lists.
+
+JSON responses also encode decimals as strings. OpenAPI describes both
+directions as strings and includes the decimal digit constraints. This
+change requires Pydantic 2.14 or later. Existing clients that send JSON
+numbers to decimal fields must switch to strings before upgrading.
+
 ## Request bodies and CSRF
 
 A body is read as JSON only when the request says it is JSON: its

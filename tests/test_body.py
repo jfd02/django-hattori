@@ -169,7 +169,7 @@ def test_body_custom_validation_error():
         set_validation_error_model(original)
 
 
-# An integer beyond 64 bits arrives whole, whatever it is read into.
+# An integer beyond 64 bits arrives whole at an integer field.
 
 large_api = HattoriAPI()
 
@@ -179,8 +179,8 @@ class Count(Schema):
 
 
 @large_api.post("/decimal")
-def large_decimal(request, value: Body[Decimal]) -> str:
-    return str(value)
+def large_decimal(request, value: Body[Decimal]) -> Decimal:
+    return value
 
 
 @large_api.post("/int")
@@ -199,9 +199,8 @@ large_client = TestClient(large_api)
 @pytest.mark.parametrize(
     "value", [2**64 + 1, -(2**63) - 1, 2**64 - 1, -(2**63), 10**100]
 )
-@pytest.mark.parametrize("path", ["/decimal", "/int"])
-def test_large_integer_body(path, value):
-    response = large_client.post(path, json=value)
+def test_large_integer_body(value):
+    response = large_client.post("/int", json=value)
     assert response.status_code == 200, response.content
     assert response.json() == str(value)
 
@@ -268,19 +267,35 @@ def test_a_key_is_read_as_sent_whatever_was_read_before():
     assert response.json() == {"username": "mallory", "admin": False}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "A JSON number is read as a float before it is validated, so a Decimal "
-        "gets only the digits a float holds. To be handled."
-    ),
-)
 @pytest.mark.parametrize(
-    "value", ["1.0000000000000000000001", "3.14159265358979323846264338"]
+    "value",
+    [
+        "1.0000000000000000000001",
+        "3.14159265358979323846264338",
+        "19.9900",
+        str(2**64 + 1),
+    ],
 )
 def test_decimal_body_keeps_every_digit(value):
-    response = large_client.post(
-        "/decimal", data=value, content_type="application/json"
-    )
+    response = large_client.post("/decimal", json=value)
     assert response.status_code == 200, response.content
     assert response.json() == value
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "1.0000000000000000000001",
+        "3.14159265358979323846264338",
+        "19.99",
+        "1e-3",
+        "1",
+        str(2**64 + 1),
+    ],
+)
+def test_decimal_body_rejects_json_numbers(raw):
+    response = large_client.post("/decimal", data=raw, content_type="application/json")
+    assert response.status_code == 422
+    error = response.json()["detail"][0]
+    assert error["loc"] == ["body"]
+    assert "string" in error["msg"]

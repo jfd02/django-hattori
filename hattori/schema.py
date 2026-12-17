@@ -23,12 +23,13 @@ from typing import (
     no_type_check,
 )
 
-import pydantic
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic.json_schema import (
+    DEFAULT_REF_TEMPLATE,
     CoreRef,
     DefsRef,
     GenerateJsonSchema,
+    JsonSchemaMode,
     JsonSchemaValue,
 )
 from pydantic_core import core_schema
@@ -46,8 +47,6 @@ type CoreSchemaField = (
     | core_schema.ComputedField
 )
 
-
-pydantic_version = list(map(int, pydantic.VERSION.split(".")[:2]))
 
 __all__ = ["BaseModel", "Field", "Schema"]
 
@@ -76,36 +75,45 @@ _MODEL_VALIDATOR_NODES = frozenset({
 })
 
 
-def _declared_title(schema: Any) -> str | None:
-    """Return the title the `Schema` a core schema node defines declares."""
-    while schema["type"] in _MODEL_VALIDATOR_NODES:
-        schema = schema["schema"]
-    if schema["type"] != "model" or not isinstance(schema["cls"], _SchemaMetaclass):
+def _literal_values(params: tuple[Any, ...]) -> list[str]:
+    values: list[str] = []
+    for param in params:
+        if get_origin(param) is Literal:
+            values.extend(
+                str(arg.value) if isinstance(arg, Enum) else str(arg)
+                for arg in get_args(param)
+            )
+        elif isinstance(param, Enum):
+            values.append(str(param.value))
+    return values
+
+
+class _SchemaNames(GenerateJsonSchema):
+    use_titles = False
+
+    def _component_name(self, schema: Any) -> str | None:
+        while schema["type"] in _MODEL_VALIDATOR_NODES:
+            schema = schema["schema"]
+        if schema["type"] != "model" or not isinstance(schema["cls"], _SchemaMetaclass):
+            return None
+        model: type[Schema] = schema["cls"]
+        if self.use_titles and (title := model.model_config.get("title")):
+            return title
+        # Pydantic builds generic refs from the origin and arguments even
+        # when model_parametrized_name gives the class a different name.
+        if _literal_values(model.__pydantic_generic_metadata__["args"]):
+            return model.__name__
         return None
-    title: str | None = schema["cls"].model_config.get("title")
-    return title
 
-
-class HattoriGenerateJsonSchema(GenerateJsonSchema):
     def generate_inner(
         self, schema: core_schema.CoreSchema | CoreSchemaField
     ) -> JsonSchemaValue:
-        # A schema that declares a title is defined under it, so its component
-        # is named what its `title` says rather than after the Python class.
-        if "ref" in schema and (title := _declared_title(schema)):
-            self._name_by_title(CoreRef(schema["ref"]), title)  # type: ignore[typeddict-item]
+        if "ref" in schema and (name := self._component_name(schema)):
+            self._prefer_name(CoreRef(schema["ref"]), name)  # type: ignore[typeddict-item]
         return super().generate_inner(schema)
 
-    def get_decimal_pattern(self, schema: Any) -> str | None:
-        # Pydantic 2.14 stopped documenting which strings a decimal accepts.
-        # Keep the pattern, which reflects `max_digits` and `decimal_places`,
-        # so the spec still states the limits the API validates. Earlier
-        # Pydantic versions add the pattern themselves and never call this.
-        pattern: str = self.build_decimal_pattern(schema)
-        return pattern
-
-    def _name_by_title(self, core_ref: CoreRef, title: str) -> None:
-        # The title goes ahead of Pydantic's own choices, which stay as the
+    def _prefer_name(self, core_ref: CoreRef, title: str) -> None:
+        # The component name goes ahead of Pydantic's own choices, which stay as the
         # fallbacks when two schemas want the same name. Pydantic picks among
         # the choices only once the whole document is generated, so adding to
         # them holds even for a ref it handed out before reaching its node.
@@ -119,6 +127,17 @@ class HattoriGenerateJsonSchema(GenerateJsonSchema):
         # between validation and serialization.
         mode_suffix = choices[1].removeprefix(choices[0])
         choices[:0] = [name, DefsRef(name + mode_suffix)]
+
+
+class HattoriGenerateJsonSchema(_SchemaNames):
+    use_titles = True
+
+    def decimal_schema(self, schema: core_schema.DecimalSchema) -> JsonSchemaValue:
+        # Both directions use strings. Pydantic supplies a different pattern
+        # for accepted input and for the canonical output of Decimal.
+        return self.str_schema(
+            core_schema.str_schema(pattern=self.build_decimal_pattern(schema))
+        )
 
     def _get_alias_name(self, field: CoreSchemaField, name: str) -> str:
         # A model that does not validate by alias (`validate_by_alias=False`)
@@ -161,48 +180,6 @@ class HattoriGenerateJsonSchema(GenerateJsonSchema):
         return result
 
 
-def _find_model_ref(schema: Any, model: type) -> str | None:
-    """Return the core-schema ref of ``model``'s own model-schema node.
-
-    Only the node whose ``cls`` is ``model`` itself is matched, so nested
-    model fields (which carry their own refs) are ignored.
-    """
-    if isinstance(schema, dict):
-        if schema.get("type") == "model" and schema.get("cls") is model:
-            return schema.get("ref")
-        for v in schema.values():
-            if isinstance(v, (dict, list)):
-                found = _find_model_ref(v, model)
-                if found is not None:
-                    return found
-    elif isinstance(schema, list):
-        for item in schema:
-            found = _find_model_ref(item, model)
-            if found is not None:
-                return found
-    return None
-
-
-def _rename_core_schema_ref(schema: Any, old_ref: str, name: str) -> None:
-    """Rename only ``old_ref`` to ``name`` across a Pydantic core schema tree.
-
-    Touches both ``ref`` definitions and the ``schema_ref`` keys that point
-    back to them (e.g. self-referential models), while leaving every other
-    model's ref untouched so nested schemas are not clobbered.
-    """
-    if isinstance(schema, dict):
-        if schema.get("ref") == old_ref:
-            schema["ref"] = name
-        if schema.get("schema_ref") == old_ref:
-            schema["schema_ref"] = name
-        for v in schema.values():
-            if isinstance(v, (dict, list)):
-                _rename_core_schema_ref(v, old_ref, name)
-    elif isinstance(schema, list):
-        for item in schema:
-            _rename_core_schema_ref(item, old_ref, name)
-
-
 @dataclass_transform(kw_only_default=True, field_specifiers=(Field,))
 class _SchemaMetaclass(ModelMetaclass):
     @no_type_check
@@ -223,46 +200,32 @@ class _SchemaMetaclass(ModelMetaclass):
 class Schema(BaseModel, metaclass=_SchemaMetaclass):
     model_config = ConfigDict()
 
-    def __class_getitem__(cls, params: Any) -> Any:
-        """Parameterize and produce clean schema names for OpenAPI.
-
-        Pydantic generates ugly $defs names for parameterized generics
-        (e.g. ``ErrorResponse_Literal_not_found__``). This override
-        renames parameterized models to use the Literal values directly
-        (e.g. ``ErrorResponse_not_found``).
-
-        Type args that are not Literal values or enum members, like ``str``,
-        add nothing to the name.
-        """
-        model = super().__class_getitem__(params)
-        if not isinstance(model, type):
-            return model
-
-        param_list = params if isinstance(params, tuple) else (params,)
-        values: list[str] = []
-        for p in param_list:
-            if get_origin(p) is Literal:
-                for a in get_args(p):
-                    # str() every part: an enum with a non-string value (e.g. an
-                    # IntEnum status code) would otherwise break "_".join below.
-                    values.append(str(a.value) if isinstance(a, Enum) else str(a))
-            elif isinstance(p, Enum):
-                values.append(str(p.value))
-
+    @classmethod
+    def model_parametrized_name(cls, params: tuple[Any, ...]) -> str:
+        """Give literal specializations names such as ErrorResponse_not_found."""
+        values = _literal_values(params)
         if values:
-            name = cls.__name__ + "_" + "_".join(values)
-            model.__name__ = name
-            model.__qualname__ = name
-            old_ref = _find_model_ref(model.__pydantic_core_schema__, model)
-            if old_ref is not None:
-                # The ref still tells every specialization apart, as Pydantic's
-                # own does by the id after its colon, which its schema names
-                # leave out: `Envelope[Literal["ok"], int]` and
-                # `Envelope[Literal["ok"], str]` share a name, not a definition.
-                ref = f"{name}:{id(model)}"
-                _rename_core_schema_ref(model.__pydantic_core_schema__, old_ref, ref)
+            return "_".join([cls.__name__, *values])
+        return super().model_parametrized_name(params)
 
-        return model
+    @classmethod
+    def model_json_schema(
+        cls,
+        by_alias: bool | None = None,
+        ref_template: str = DEFAULT_REF_TEMPLATE,
+        schema_generator: type[GenerateJsonSchema] = _SchemaNames,
+        mode: JsonSchemaMode = "validation",
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Keep Pydantic's schema defaults and use the model's literal names for $defs."""
+        if by_alias is not None:
+            kwargs["by_alias"] = by_alias
+        return super().model_json_schema(
+            ref_template=ref_template,
+            schema_generator=schema_generator,
+            mode=mode,
+            **kwargs,
+        )
 
     @classmethod
     def json_schema(cls) -> dict[str, Any]:

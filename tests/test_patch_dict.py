@@ -1,6 +1,7 @@
 from typing import Annotated
 
 import pytest
+from pydantic import TypeAdapter, field_validator
 
 from hattori import Field, HattoriAPI, Schema
 from hattori.patch_dict import PatchDict, PatchName, create_patch_schema
@@ -290,3 +291,21 @@ def test_create_patch_schema_accepts_a_name_directly():
     assert create_patch_schema(
         FlagsSchema, name="Explicit"
     )._wrapped_model.__name__ == ("Explicit")
+
+
+def test_patch_keeps_aliases_and_validators_without_running_default_factories():
+    def make_label():
+        raise AssertionError("patches should not construct missing fields")
+
+    class Item(Schema):
+        label: str = Field(alias="displayName", default_factory=make_label)
+
+        @field_validator("label")
+        @classmethod
+        def trim(cls, value):
+            return value.strip()
+
+    patch = TypeAdapter(create_patch_schema(Item))
+    assert patch.validate_python({}) == {}
+    assert patch.validate_python({"displayName": " New "}) == {"label": "New"}
+    assert Item.model_fields["label"].default_factory is make_label

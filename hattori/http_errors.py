@@ -163,9 +163,7 @@ def narrowed_error_body(error: type, error_code: str) -> type[ErrorBody]:
     )
     # ApiError supplies code and message by their Python names. Accept names
     # on this generated model while retaining aliases and the base's validators.
-    # populate_by_name covers Pydantic <2.11; validate_by_name overrides an
-    # explicit alias-only configuration on newer versions.
-    body.model_config.update({"populate_by_name": True, "validate_by_name": True})
+    body.model_config["validate_by_name"] = True
     body.model_rebuild(force=True)
     body.__hattori_error__ = error
     return body

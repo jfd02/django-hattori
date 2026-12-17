@@ -1,8 +1,12 @@
 import re
 from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import (
     TYPE_CHECKING,
+    Annotated,
     Any,
+    ClassVar,
     TypeVar,
     cast,
 )
@@ -11,6 +15,7 @@ from django.conf import settings
 from django.http import HttpRequest
 from pydantic import BaseModel
 from pydantic.fields import FieldInfo
+from pydantic_core import PydanticCustomError, SchemaValidator, core_schema
 
 from hattori.errors import HttpError
 from hattori.responses import json_loads
@@ -30,11 +35,32 @@ __all__ = [
 ]
 
 TModel = TypeVar("TModel", bound="ParamModel")
-TModels = list[TModel]
+type TModels = list[type[ParamModel]]
+
+
+@dataclass
+class ParamBinding:
+    """How a view's parameters map to the request and back to public error paths."""
+
+    flatten_map: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    reverse_map: dict[tuple[str, ...], tuple[str, ...]] = field(default_factory=dict)
+    defaulted_models: list[tuple[str, ...]] = field(default_factory=list)
+    collection_fields: list[str] = field(default_factory=list)
+    csv_fields: list[str] = field(default_factory=list)
+    body_key: str | None = None
+    body_validator: SchemaValidator | None = None
+    multipart_parts: dict[str, str] = field(default_factory=dict)
+
+    def public_error_loc(self, loc: tuple[Any, ...]) -> tuple[Any, ...]:
+        """Report the path sent by the client, without the view's argument names."""
+        if self.body_key and loc[:1] == (self.body_key,):
+            return loc[1:]
+        return self.reverse_map.get(loc, loc)
 
 
 class ParamModel(BaseModel, ABC):
-    __hattori_param_source__ = None
+    __hattori_param_source__: ClassVar[str]
+    _binding: ClassVar[ParamBinding] = ParamBinding()
 
     @classmethod
     @abstractmethod
@@ -52,11 +78,14 @@ class ParamModel(BaseModel, ABC):
     ) -> TModel:
         data = cls.get_request_data(request, api, path_params)
         data = cls._map_data_paths(data)
-        return cls.model_validate(data, context={"request": request})
+        context = {"request": request}
+        if (validator := cls._binding.body_validator) is not None:
+            return cast(TModel, validator.validate_python(data, context=context))
+        return cls.model_validate(data, context=context)
 
     @classmethod
     def _map_data_paths(cls, data: dict[str, Any]) -> dict[str, Any]:
-        flatten_map = getattr(cls, "__hattori_flatten_map__", None)
+        flatten_map = cls._binding.flatten_map
         if not flatten_map:
             return data
 
@@ -69,7 +98,7 @@ class ParamModel(BaseModel, ABC):
             cls._map_data_path(mapped_data, value, path)
         # A schema with a default, none of whose fields was sent, takes that
         # default instead of being built from no data at all.
-        for path in getattr(cls, "__hattori_defaulted_models__", ()):
+        for path in cls._binding.defaulted_models:
             if path not in sent:
                 _pop_path(mapped_data, path)
         return mapped_data
@@ -126,26 +155,29 @@ def _split_lists(data: Any, list_fields: list[str]) -> dict[str, Any]:
 
 
 class QueryModel(ParamModel):
+    __hattori_param_source__ = "query"
+
     @classmethod
     def get_request_data(
         cls, request: HttpRequest, api: HattoriAPI, path_params: dict[str, Any]
     ) -> dict[str, Any]:
-        list_fields = getattr(cls, "__hattori_collection_fields__", [])
-        csv_fields = getattr(cls, "__hattori_csv_fields__", None)
-        return _parse_querydict(request.GET, list_fields, csv_fields)
+        return _parse_querydict(
+            request.GET, cls._binding.collection_fields, cls._binding.csv_fields
+        )
 
 
 class PathModel(ParamModel):
+    __hattori_param_source__ = "path"
+
     @classmethod
     def get_request_data(
         cls, request: HttpRequest, api: HattoriAPI, path_params: dict[str, Any]
     ) -> dict[str, Any]:
-        list_fields = getattr(cls, "__hattori_collection_fields__", [])
-        return _split_lists(path_params, list_fields)
+        return _split_lists(path_params, cls._binding.collection_fields)
 
 
 class HeaderModel(ParamModel):
-    __hattori_flatten_map__: dict[str, Any]
+    __hattori_param_source__ = "header"
 
     @classmethod
     def get_request_data(
@@ -153,20 +185,20 @@ class HeaderModel(ParamModel):
     ) -> dict[str, Any]:
         data = {}
         headers = request.headers
-        for name in cls.__hattori_flatten_map__:
+        for name in cls._binding.flatten_map:
             if name in headers:
                 data[name] = headers[name]
-        list_fields = getattr(cls, "__hattori_collection_fields__", [])
-        return _split_lists(data, list_fields)
+        return _split_lists(data, cls._binding.collection_fields)
 
 
 class CookieModel(ParamModel):
+    __hattori_param_source__ = "cookie"
+
     @classmethod
     def get_request_data(
         cls, request: HttpRequest, api: HattoriAPI, path_params: dict[str, Any]
     ) -> dict[str, Any]:
-        list_fields = getattr(cls, "__hattori_collection_fields__", [])
-        return _split_lists(request.COOKIES, list_fields)
+        return _split_lists(request.COOKIES, cls._binding.collection_fields)
 
 
 def is_json_media_type(content_type: str) -> bool:
@@ -176,8 +208,70 @@ def is_json_media_type(content_type: str) -> bool:
     )
 
 
+def _decimal_input(value: Any) -> Any:
+    # A Decimal may come from a validated default or a Python validator.
+    # The JSON decoder itself can only supply a string here without rounding.
+    if not isinstance(value, (str, Decimal)):
+        raise PydanticCustomError(
+            "decimal_string",
+            "Send decimal values as JSON strings to preserve precision",
+        )
+    return value
+
+
+def _decimal_strings(node: Any) -> Any:
+    """Copy only the paths to decimals in a request's Pydantic schema.
+
+    A nested model can also serve as a response or be used directly in Python.
+    Its own validator and schema must stay untouched.
+    """
+    if isinstance(node, dict):
+        kind = node.get("type")
+        if kind == "decimal":
+            decimal = node.copy()
+            ref = decimal.pop("ref", None)
+            # The input type is checked first, even on strict models.
+            decimal["strict"] = False
+            return core_schema.no_info_before_validator_function(
+                _decimal_input, decimal, ref=ref
+            )
+        result = node
+        for key, child in node.items():
+            # Model field maps may themselves have fields named "default" or "type".
+            if isinstance(kind, str) and key in (
+                "default",
+                "metadata",
+                "config",
+                "serialization",
+                "expected",
+                "function",
+            ):
+                continue
+            updated = _decimal_strings(child)
+            if updated is not child:
+                if result is node:
+                    result = node.copy()
+                result[key] = updated
+        return result
+    if isinstance(node, list | tuple):
+        items = [_decimal_strings(child) for child in node]
+        if any(a is not b for a, b in zip(items, node, strict=True)):
+            return tuple(items) if isinstance(node, tuple) else items
+    return node
+
+
+def body_validator(model: type[ParamModel]) -> SchemaValidator | None:
+    """Compile the string requirement once, only for bodies declaring decimals."""
+    schema = model.__pydantic_core_schema__
+    updated = _decimal_strings(schema)
+    if updated is schema:
+        return None
+    # Reusing a nested model's existing validator would skip its string checks.
+    return SchemaValidator(updated, _use_prebuilt=False)
+
+
 class BodyModel(ParamModel):
-    __read_from_single_attr__: str
+    __hattori_param_source__ = "body"
 
     @classmethod
     def get_request_data(
@@ -208,40 +302,39 @@ class BodyModel(ParamModel):
                 msg += f" ({e})"
             raise HttpError(400, msg) from e
 
-        varname = getattr(cls, "__read_from_single_attr__", None)
+        varname = cls._binding.body_key
         if varname:
             data = {varname: data}
         return cast("dict[str, Any]", data)
 
 
 class FormModel(ParamModel):
+    __hattori_param_source__ = "form"
+
     @classmethod
     def get_request_data(
         cls, request: HttpRequest, api: HattoriAPI, path_params: dict[str, Any]
     ) -> dict[str, Any]:
-        list_fields = getattr(cls, "__hattori_collection_fields__", [])
-        return _parse_querydict(request.POST, list_fields)
+        return _parse_querydict(request.POST, cls._binding.collection_fields)
 
 
 class FileModel(ParamModel):
+    __hattori_param_source__ = "file"
+
     @classmethod
     def get_request_data(
         cls, request: HttpRequest, api: HattoriAPI, path_params: dict[str, Any]
     ) -> dict[str, Any]:
-        list_fields = getattr(cls, "__hattori_collection_fields__", [])
-        return _parse_querydict(request.FILES, list_fields)
+        return _parse_querydict(request.FILES, cls._binding.collection_fields)
 
 
 class _MultiPartBodyModel(BodyModel):
-    # How each body param's part is read ("json", "text" or "scalar"), by alias.
-    __hattori_body_params__: dict[str, str]
-
     @classmethod
     def get_request_data(
         cls, request: HttpRequest, api: HattoriAPI, path_params: dict[str, Any]
     ) -> dict[str, Any]:
         results: dict[str, Any] = {}
-        for name, kind in cls.__hattori_body_params__.items():
+        for name, kind in cls._binding.multipart_parts.items():
             if name in request.POST:
                 data = request.POST[name]
                 if kind == "text":
@@ -287,6 +380,15 @@ def is_comma_separated(field: FieldInfo) -> bool:
 
 
 class Param(FieldInfo):  # type: ignore[misc]
+    _model: ClassVar[type[ParamModel]]
+
+    def __class_getitem__(cls, item: Any) -> Any:
+        """Query[T] and QueryEx[T, P(...)] both declare Annotated[T, Query(...)]."""
+        if isinstance(item, tuple):
+            annotation, options = item
+            return Annotated[annotation, cls(**options)]
+        return Annotated[item, cls()]
+
     def __init__(
         self,
         default: Any = ...,
@@ -372,11 +474,6 @@ class Param(FieldInfo):  # type: ignore[misc]
         declared = {k: v for k, v in self._declared.items() if k != "default_factory"}
         return type(self)(default, **declared)
 
-    @classmethod
-    def _param_source(cls) -> str:
-        "Openapi param.in value or body type"
-        return cls.__name__.lower()
-
 
 class Path(Param):  # type: ignore[misc]
     _model = PathModel
@@ -404,11 +501,3 @@ class Form(Param):  # type: ignore[misc]
 
 class File(Param):  # type: ignore[misc]
     _model = FileModel
-
-
-class _MultiPartBody(Param):  # type: ignore[misc]
-    _model = _MultiPartBodyModel
-
-    @classmethod
-    def _param_source(cls) -> str:
-        return "body"
