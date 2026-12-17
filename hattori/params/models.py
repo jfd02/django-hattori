@@ -1,10 +1,8 @@
 import re
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
     Any,
-    ClassVar,
     TypeVar,
     cast,
 )
@@ -32,31 +30,11 @@ __all__ = [
 ]
 
 TModel = TypeVar("TModel", bound="ParamModel")
-type TModels = list[type[ParamModel]]
-
-
-@dataclass
-class ParamBinding:
-    """How a view's parameters map to the request and back to public error paths."""
-
-    flatten_map: dict[str, tuple[str, ...]] = field(default_factory=dict)
-    reverse_map: dict[tuple[str, ...], tuple[str, ...]] = field(default_factory=dict)
-    defaulted_models: list[tuple[str, ...]] = field(default_factory=list)
-    collection_fields: list[str] = field(default_factory=list)
-    csv_fields: list[str] = field(default_factory=list)
-    body_key: str | None = None
-    multipart_parts: dict[str, str] = field(default_factory=dict)
-
-    def public_error_loc(self, loc: tuple[Any, ...]) -> tuple[Any, ...]:
-        """Report the path sent by the client, without the view's argument names."""
-        if self.body_key and loc[:1] == (self.body_key,):
-            return loc[1:]
-        return self.reverse_map.get(loc, loc)
+TModels = list[TModel]
 
 
 class ParamModel(BaseModel, ABC):
-    __hattori_param_source__: ClassVar[str]
-    _binding: ClassVar[ParamBinding] = ParamBinding()
+    __hattori_param_source__ = None
 
     @classmethod
     @abstractmethod
@@ -78,7 +56,7 @@ class ParamModel(BaseModel, ABC):
 
     @classmethod
     def _map_data_paths(cls, data: dict[str, Any]) -> dict[str, Any]:
-        flatten_map = cls._binding.flatten_map
+        flatten_map = getattr(cls, "__hattori_flatten_map__", None)
         if not flatten_map:
             return data
 
@@ -91,7 +69,7 @@ class ParamModel(BaseModel, ABC):
             cls._map_data_path(mapped_data, value, path)
         # A schema with a default, none of whose fields was sent, takes that
         # default instead of being built from no data at all.
-        for path in cls._binding.defaulted_models:
+        for path in getattr(cls, "__hattori_defaulted_models__", ()):
             if path not in sent:
                 _pop_path(mapped_data, path)
         return mapped_data
@@ -148,29 +126,26 @@ def _split_lists(data: Any, list_fields: list[str]) -> dict[str, Any]:
 
 
 class QueryModel(ParamModel):
-    __hattori_param_source__ = "query"
-
     @classmethod
     def get_request_data(
         cls, request: HttpRequest, api: HattoriAPI, path_params: dict[str, Any]
     ) -> dict[str, Any]:
-        return _parse_querydict(
-            request.GET, cls._binding.collection_fields, cls._binding.csv_fields
-        )
+        list_fields = getattr(cls, "__hattori_collection_fields__", [])
+        csv_fields = getattr(cls, "__hattori_csv_fields__", None)
+        return _parse_querydict(request.GET, list_fields, csv_fields)
 
 
 class PathModel(ParamModel):
-    __hattori_param_source__ = "path"
-
     @classmethod
     def get_request_data(
         cls, request: HttpRequest, api: HattoriAPI, path_params: dict[str, Any]
     ) -> dict[str, Any]:
-        return _split_lists(path_params, cls._binding.collection_fields)
+        list_fields = getattr(cls, "__hattori_collection_fields__", [])
+        return _split_lists(path_params, list_fields)
 
 
 class HeaderModel(ParamModel):
-    __hattori_param_source__ = "header"
+    __hattori_flatten_map__: dict[str, Any]
 
     @classmethod
     def get_request_data(
@@ -178,20 +153,20 @@ class HeaderModel(ParamModel):
     ) -> dict[str, Any]:
         data = {}
         headers = request.headers
-        for name in cls._binding.flatten_map:
+        for name in cls.__hattori_flatten_map__:
             if name in headers:
                 data[name] = headers[name]
-        return _split_lists(data, cls._binding.collection_fields)
+        list_fields = getattr(cls, "__hattori_collection_fields__", [])
+        return _split_lists(data, list_fields)
 
 
 class CookieModel(ParamModel):
-    __hattori_param_source__ = "cookie"
-
     @classmethod
     def get_request_data(
         cls, request: HttpRequest, api: HattoriAPI, path_params: dict[str, Any]
     ) -> dict[str, Any]:
-        return _split_lists(request.COOKIES, cls._binding.collection_fields)
+        list_fields = getattr(cls, "__hattori_collection_fields__", [])
+        return _split_lists(request.COOKIES, list_fields)
 
 
 def is_json_media_type(content_type: str) -> bool:
@@ -202,7 +177,7 @@ def is_json_media_type(content_type: str) -> bool:
 
 
 class BodyModel(ParamModel):
-    __hattori_param_source__ = "body"
+    __read_from_single_attr__: str
 
     @classmethod
     def get_request_data(
@@ -233,39 +208,40 @@ class BodyModel(ParamModel):
                 msg += f" ({e})"
             raise HttpError(400, msg) from e
 
-        varname = cls._binding.body_key
+        varname = getattr(cls, "__read_from_single_attr__", None)
         if varname:
             data = {varname: data}
         return cast("dict[str, Any]", data)
 
 
 class FormModel(ParamModel):
-    __hattori_param_source__ = "form"
-
     @classmethod
     def get_request_data(
         cls, request: HttpRequest, api: HattoriAPI, path_params: dict[str, Any]
     ) -> dict[str, Any]:
-        return _parse_querydict(request.POST, cls._binding.collection_fields)
+        list_fields = getattr(cls, "__hattori_collection_fields__", [])
+        return _parse_querydict(request.POST, list_fields)
 
 
 class FileModel(ParamModel):
-    __hattori_param_source__ = "file"
-
     @classmethod
     def get_request_data(
         cls, request: HttpRequest, api: HattoriAPI, path_params: dict[str, Any]
     ) -> dict[str, Any]:
-        return _parse_querydict(request.FILES, cls._binding.collection_fields)
+        list_fields = getattr(cls, "__hattori_collection_fields__", [])
+        return _parse_querydict(request.FILES, list_fields)
 
 
 class _MultiPartBodyModel(BodyModel):
+    # How each body param's part is read ("json", "text" or "scalar"), by alias.
+    __hattori_body_params__: dict[str, str]
+
     @classmethod
     def get_request_data(
         cls, request: HttpRequest, api: HattoriAPI, path_params: dict[str, Any]
     ) -> dict[str, Any]:
         results: dict[str, Any] = {}
-        for name, kind in cls._binding.multipart_parts.items():
+        for name, kind in cls.__hattori_body_params__.items():
             if name in request.POST:
                 data = request.POST[name]
                 if kind == "text":
@@ -311,8 +287,6 @@ def is_comma_separated(field: FieldInfo) -> bool:
 
 
 class Param(FieldInfo):  # type: ignore[misc]
-    _model: ClassVar[type[ParamModel]]
-
     def __init__(
         self,
         default: Any,
@@ -402,6 +376,11 @@ class Param(FieldInfo):  # type: ignore[misc]
         declared = {k: v for k, v in self._declared.items() if k != "default_factory"}
         return type(self)(default, **declared)
 
+    @classmethod
+    def _param_source(cls) -> str:
+        "Openapi param.in value or body type"
+        return cls.__name__.lower()
+
 
 class Path(Param):  # type: ignore[misc]
     _model = PathModel
@@ -429,3 +408,11 @@ class Form(Param):  # type: ignore[misc]
 
 class File(Param):  # type: ignore[misc]
     _model = FileModel
+
+
+class _MultiPartBody(Param):  # type: ignore[misc]
+    _model = _MultiPartBodyModel
+
+    @classmethod
+    def _param_source(cls) -> str:
+        return "body"

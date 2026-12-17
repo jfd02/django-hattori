@@ -1048,7 +1048,7 @@ class Operation(Guard):
     def _get_values(
         self, request: HttpRequest, path_params: Any, temporal_response: HttpResponse
     ) -> dict[str, Any]:
-        values: dict[str, Any] = {}
+        values = {}
         error_contexts: list[ValidationErrorContext] = []
         for model in self.models:
             try:
