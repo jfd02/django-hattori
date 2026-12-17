@@ -13,8 +13,12 @@ from hattori import (
     BodyEx,
     HattoriAPI,
     P,
+    PatchDict,
+    Query,
+    QueryEx,
     Schema,
 )
+from hattori.params import functions as param_functions
 from hattori.security import HttpBearer
 from hattori.testing import TestAsyncClient, TestClient
 from hattori.testing.client import HattoriTestResponse
@@ -111,3 +115,16 @@ async def async_client_responses(client: TestAsyncClient) -> None:
     assert_type(await client.get("/", data=QueryDict("a=1&a=2")), HattoriTestResponse)
     assert_type(await client.get("/", data="raw"), HattoriTestResponse)
     assert_type(await client.get("/", data=b"raw"), HattoriTestResponse)
+
+
+def parameter_types(
+    body: PatchDict[Payload],
+    ids: Query[list[int]],
+    limit: QueryEx[int, P(gt=0)],
+    offset: int = param_functions.Query(0, ge=0),
+) -> None:
+    assert_type(ids, list[int])
+    assert_type(limit, int)
+    assert_type(offset, int)
+    body.update({"x": 1})
+    param_functions.Query(explode="no")  # type: ignore[arg-type]
