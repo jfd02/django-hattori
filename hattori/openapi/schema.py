@@ -17,7 +17,7 @@ from hattori.errors import (
     get_validation_error_model,
 )
 from hattori.operation import Operation
-from hattori.params.models import TModels, _MultiPartBodyModel
+from hattori.params.models import FormModel, ParamModel, TModels, _MultiPartBodyModel
 from hattori.schema import HattoriGenerateJsonSchema
 from hattori.security.apikey import APIKeyCookie
 from hattori.security.base import auth_challenges, auth_declaration, auth_layers
@@ -388,11 +388,11 @@ class OpenAPISchema(dict):
                 result.extend(self._extract_parameters(model))
         return result
 
-    def _extract_parameters(self, model: Any) -> list[dict[str, Any]]:
+    def _extract_parameters(self, model: type[ParamModel]) -> list[dict[str, Any]]:
         result = []
-        csv_fields = set(getattr(model, "__hattori_csv_fields__", []))
-        flatten_map = getattr(model, "__hattori_flatten_map__", {})
-        defaulted = set(getattr(model, "__hattori_defaulted_models__", ()))
+        csv_fields = set(model._binding.csv_fields)
+        flatten_map = model._binding.flatten_map
+        defaulted = set(model._binding.defaulted_models)
 
         schema = model.model_json_schema(
             ref_template=REF_TEMPLATE,
@@ -488,7 +488,7 @@ class OpenAPISchema(dict):
         schema_generator: type[HattoriGenerateJsonSchema] = HattoriGenerateJsonSchema,
     ) -> tuple[dict[str, Any], bool]:
         error_refs: dict[type[ErrorBody], str] = {}
-        if hasattr(model, "__hattori_flatten_map__"):
+        if issubclass(model, FormModel):
             schema = self._flatten_schema(model)
         elif error_models:
             # Generate together to get Pydantic's actual refs, including its
