@@ -72,24 +72,41 @@ class AuthBase(ABC):
     #: API-key auth have no standard challenge; custom schemes opt in explicitly.
     www_authenticate: str | None = None
 
-    def __init__(self) -> None:
+    openapi_type: str
+    openapi_description: str | None = None
+    openapi_scheme: str | None = None
+    openapi_bearerFormat: str | None = None
+    openapi_name: str | None = None
+    openapi_in: str | None = None
+    openapi_flows: dict[str, Any] | None = None
+    openapi_openIdConnectUrl: str | None = None
+
+    def get_security_schema(self) -> SecuritySchema:
+        """Build the OpenAPI security scheme. Override to add extension fields."""
         if not hasattr(self, "openapi_type"):
             raise ConfigError("If you extend AuthBase you need to define openapi_type")
+        fields = {
+            "description": self.openapi_description,
+            "scheme": self.openapi_scheme,
+            "bearerFormat": self.openapi_bearerFormat,
+            "name": self.openapi_name,
+            "in": self.openapi_in,
+            "flows": self.openapi_flows,
+            "openIdConnectUrl": self.openapi_openIdConnectUrl,
+        }
+        return SecuritySchema(
+            self.openapi_type,
+            **{key: value for key, value in fields.items() if value is not None},
+        )
 
-        kwargs = {}
-        for attr in dir(self):
-            if attr.startswith("openapi_"):
-                name = attr.replace("openapi_", "", 1)
-                kwargs[name] = getattr(self, attr)
-        self.openapi_security_schema = SecuritySchema(**kwargs)
-
-        self.is_async = False
-        if hasattr(self, "authenticate"):  # pragma: no branch
-            self.is_async = is_async_callable(self.authenticate)
+    def __init__(self) -> None:
+        self.openapi_security_schema = self.get_security_schema()
+        target = _auth_target(self)
+        self.is_async = is_async_callable(target)
 
         # Only the APIReturn arms of the annotation contribute. No annotation
         # means no typed auth entries in the OpenAPI spec.
-        arms = return_annotation_arms(_auth_target(self))
+        arms = return_annotation_arms(target)
         declared = declared_responses(arms or (), f"{type(self).__name__}.authenticate")
         self.auth_responses: dict[int, Any] = declared.schemas
         self.auth_descriptions: dict[int, list[str]] = declared.descriptions

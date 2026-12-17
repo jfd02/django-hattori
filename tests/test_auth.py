@@ -515,6 +515,38 @@ def test_security_scheme_name_collision_disambiguates():
     assert used_a | used_b == {"ApiKey", "ApiKey_2"}
 
 
+def test_auth_only_reads_declared_security_scheme_fields():
+    class Token(HttpBearer):
+        openapi_description = "An access token"
+        openapi_bearerFormat = "JWT"
+
+        @property
+        def openapi_helper(self):
+            raise AssertionError("An unrelated property should never be evaluated")
+
+        def get_security_schema(self):
+            scheme = super().get_security_schema()
+            scheme["x-audience"] = "users"
+            return scheme
+
+        def authenticate(self, request, token):
+            return token
+
+    api = HattoriAPI(auth=Token())
+
+    @api.get("/me")
+    def me(request) -> str:
+        return request.auth
+
+    assert api.get_openapi_schema()["components"]["securitySchemes"]["Token"] == {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "An access token",
+        "bearerFormat": "JWT",
+        "x-audience": "users",
+    }
+
+
 def test_invalid_setup():
     request = Mock()
     headers = {"Authorization": "Bearer test"}
