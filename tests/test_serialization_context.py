@@ -1,13 +1,21 @@
-from typing import Any
+from typing import Annotated, Any
 
 import pytest
 from django.utils.functional import Promise
 from django.utils.translation import gettext_lazy
-from pydantic import field_serializer, model_serializer
+from pydantic import (
+    AfterValidator,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_serializer,
+    model_serializer,
+)
+from pydantic_core import PydanticCustomError
 
-from hattori import JSONL, HattoriAPI, Router, Schema
-from hattori.errors import ConfigError
-from hattori.renderers import BaseRenderer
+from hattori import JSONL, Created, HattoriAPI, Router, Schema
+from hattori.errors import ConfigError, HttpError
+from hattori.renderers import BaseRenderer, JSONRenderer
 from hattori.testing import TestClient
 
 RESPONSE_SHAPES = ["instance", "dict", "list", "optional"]
@@ -204,3 +212,147 @@ def test_streamed_items_use_json_serialization():
         yield Payload(value=0, values={0})
 
     assert TestClient(api).get("/payload").content == b'{"value":"0","values":[0]}\n'
+
+
+@pytest.mark.parametrize(
+    "annotation, value, expected",
+    [
+        (float, float("inf"), b"null"),
+        (list[float], [float("inf")], b"[null]"),
+        (dict[str, float], {"value": float("inf")}, b'{"value":null}'),
+    ],
+)
+def test_default_json_uses_null_for_nonfinite_floats(annotation, value, expected):
+    api = HattoriAPI()
+
+    @api.get("/payload")
+    def payload(request) -> annotation:
+        return value
+
+    assert TestClient(api).get("/payload").content == expected
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_model_nan_setting_still_produces_json_null(dynamic):
+    class CustomFloat(Schema):
+        model_config = ConfigDict(ser_json_inf_nan="strings")
+        number: float
+
+    annotation = list[Any] if dynamic else list[CustomFloat]
+    api = HattoriAPI()
+
+    @api.get("/payload")
+    def payload(request) -> annotation:
+        return [CustomFloat(number=float("nan"))]
+
+    assert TestClient(api).get("/payload").content == b'[{"number":null}]'
+
+
+def test_duplicate_aliases_only_emit_the_final_value():
+    class Aliased(Schema):
+        first: str = Field(serialization_alias="value")
+        last: str = Field(serialization_alias="value")
+
+    api = HattoriAPI()
+
+    @api.get("/payload", by_alias=True)
+    def payload(request) -> Aliased:
+        return Aliased(first="private", last="public")
+
+    assert TestClient(api).get("/payload").content == b'{"value":"public"}'
+
+
+def test_response_validation_keeps_field_location_and_custom_error():
+    def reject(value):
+        raise PydanticCustomError("invalid_item", "Invalid item")
+
+    api = HattoriAPI()
+
+    @api.get("/payload")
+    def payload(request) -> list[Annotated[int, AfterValidator(reject)]]:
+        return [1]
+
+    with pytest.raises(ValidationError) as exc:
+        TestClient(api).get("/payload")
+    assert exc.value.title == "HattoriResponseSchema"
+    assert exc.value.errors()[0]["loc"] == ("response", 0)
+    assert exc.value.errors()[0]["type"] == "invalid_item"
+
+
+@pytest.mark.parametrize("hook", ["renderer", "api"])
+def test_json_response_hooks_receive_dumped_data(hook):
+    class CustomRenderer(JSONRenderer):
+        def render(self, request, data, *, response_status):
+            return super().render(
+                request, [response_status, data], response_status=response_status
+            )
+
+    class CustomAPI(HattoriAPI):
+        def create_response(self, request, data, **kwargs):
+            status = (
+                kwargs["temporal_response"].status_code
+                if "temporal_response" in kwargs
+                else kwargs["status"]
+            )
+            return super().create_response(request, [status, data], **kwargs)
+
+    api = CustomAPI() if hook == "api" else HattoriAPI(renderer=CustomRenderer())
+
+    @api.get("/payload")
+    def payload(request, value: int) -> Created[int]:
+        return Created(value)
+
+    client = TestClient(api)
+    assert client.get("/payload?value=10").json() == [201, 10]
+    status, body = client.get("/payload").json()
+    assert status == 422
+    assert body["detail"][0]["loc"] == ["query", "value"]
+
+
+@pytest.mark.parametrize(
+    "owner, method", [(HattoriAPI, "create_response"), (JSONRenderer, "render")]
+)
+@pytest.mark.parametrize(
+    "path, status",
+    [("/payload?value=1", 200), ("/payload?value=-1", 400), ("/payload", 422)],
+)
+def test_class_response_hooks_can_redact_json(monkeypatch, owner, method, path, status):
+    api = HattoriAPI()
+
+    @api.get("/payload")
+    def payload(request, value: int) -> int:
+        if value < 0:
+            raise HttpError(400, "negative")
+        return value
+
+    original = getattr(owner, method)
+
+    def redact(self, request, data, **kwargs):
+        return original(self, request, {"redacted": True}, **kwargs)
+
+    monkeypatch.setattr(owner, method, redact)
+    response = TestClient(api).get(path)
+    assert response.status_code == status
+    assert response.json() == {"redacted": True}
+
+
+def test_response_field_validation_context_and_exclusion():
+    def read_field(value, info):
+        assert info.field_name == "response"
+        assert info.data == {}
+        assert info.context["response_status"] == 200
+        return value + 1
+
+    api = HattoriAPI()
+
+    @api.get("/validated")
+    def validated(request) -> Annotated[int, AfterValidator(read_field)]:
+        return 41
+
+    @api.get("/excluded")
+    def excluded(request) -> Annotated[str, Field(exclude=True)]:
+        return "private"
+
+    client = TestClient(api)
+    assert client.get("/validated").json() == 42
+    assert client.get("/excluded").content == b"null"
