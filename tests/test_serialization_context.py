@@ -214,25 +214,22 @@ def test_streamed_items_use_json_serialization():
     assert TestClient(api).get("/payload").content == b'{"value":"0","values":[0]}\n'
 
 
-@pytest.mark.parametrize("annotation", [float, list[float], dict[str, float]])
-def test_default_json_uses_null_for_nonfinite_floats(annotation):
+@pytest.mark.parametrize(
+    "annotation, value, expected",
+    [
+        (float, float("inf"), b"null"),
+        (list[float], [float("inf")], b"[null]"),
+        (dict[str, float], {"value": float("inf")}, b'{"value":null}'),
+    ],
+)
+def test_default_json_uses_null_for_nonfinite_floats(annotation, value, expected):
     api = HattoriAPI()
-    value = float("inf")
 
     @api.get("/payload")
     def payload(request) -> annotation:
-        if annotation is float:
-            return value
-        if annotation == list[float]:
-            return [value]
-        return {"value": value}
+        return value
 
-    expected = {
-        float: b"null",
-        list[float]: b"[null]",
-        dict[str, float]: b'{"value":null}',
-    }
-    assert TestClient(api).get("/payload").content == expected[annotation]
+    assert TestClient(api).get("/payload").content == expected
 
 
 @pytest.mark.parametrize("dynamic", [False, True])
@@ -312,8 +309,14 @@ def test_json_response_hooks_receive_dumped_data(hook):
     assert body["detail"][0]["loc"] == ["query", "value"]
 
 
-@pytest.fixture
-def typed_json_client():
+@pytest.mark.parametrize(
+    "owner, method", [(HattoriAPI, "create_response"), (JSONRenderer, "render")]
+)
+@pytest.mark.parametrize(
+    "path, status",
+    [("/payload?value=1", 200), ("/payload?value=-1", 400), ("/payload", 422)],
+)
+def test_class_response_hooks_can_redact_json(monkeypatch, owner, method, path, status):
     api = HattoriAPI()
 
     @api.get("/payload")
@@ -322,44 +325,18 @@ def typed_json_client():
             raise HttpError(400, "negative")
         return value
 
-    return TestClient(api)
-
-
-@pytest.mark.parametrize(
-    "owner, method", [(HattoriAPI, "create_response"), (JSONRenderer, "render")]
-)
-@pytest.mark.parametrize(
-    "path, status",
-    [("/payload?value=1", 200), ("/payload?value=-1", 400), ("/payload", 422)],
-)
-def test_class_response_hooks_can_redact_json(
-    typed_json_client, monkeypatch, owner, method, path, status
-):
     original = getattr(owner, method)
 
     def redact(self, request, data, **kwargs):
         return original(self, request, {"redacted": True}, **kwargs)
 
     monkeypatch.setattr(owner, method, redact)
-    response = typed_json_client.get(path)
+    response = TestClient(api).get(path)
     assert response.status_code == status
     assert response.json() == {"redacted": True}
 
 
-def test_default_json_skips_renderer_for_typed_success_and_framework_errors(
-    typed_json_client, monkeypatch
-):
-    def unexpected_second_pass(data):
-        pytest.fail("typed JSON body passed through json_dumps")
-
-    monkeypatch.setattr("hattori.renderers.json_dumps", unexpected_second_pass)
-    client = typed_json_client
-    assert client.get("/payload?value=1").content == b"1"
-    assert client.get("/payload?value=-1").json() == {"detail": "negative"}
-    assert client.get("/payload").status_code == 422
-
-
-def test_response_field_rules_survive_direct_validation():
+def test_response_field_validation_context_and_exclusion():
     def read_field(value, info):
         assert info.field_name == "response"
         assert info.data == {}

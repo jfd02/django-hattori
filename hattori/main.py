@@ -13,7 +13,6 @@ from asgiref.sync import async_to_sync
 from django.http import HttpRequest, HttpResponse
 from django.http.response import HttpResponseBase
 from django.urls import URLPattern, URLResolver, get_resolver, get_urlconf, reverse
-from django.utils.module_loading import import_string
 
 from hattori.constants import NOT_SET, NOT_SET_TYPE
 from hattori.decorators import DecoratorMode
@@ -21,8 +20,8 @@ from hattori.errors import (
     ConfigError,
     ValidationError,
     ValidationErrorContext,
-    set_default_exc_handlers,
 )
+from hattori.exception_handlers import set_default_exc_handlers
 from hattori.openapi import get_schema
 from hattori.openapi.docs import DocsBase, Swagger
 from hattori.openapi.schema import OpenAPISchema, get_operation_id
@@ -31,13 +30,14 @@ from hattori.openapi.urls import (
     get_root_url,
     shared_namespace_error,
 )
+from hattori.operation import _OperationKwargs
 from hattori.renderers import BaseRenderer, JSONRenderer
 from hattori.router import (
     BoundRouter,
     Router,
     RouterMount,
     _HTTPMethodDecorators,
-    _OperationOptions,
+    _register_router,
     _RouterRegistration,
 )
 from hattori.security.permissions import validate_permissions
@@ -160,57 +160,13 @@ class HattoriAPI(_HTTPMethodDecorators):
         self.add_router("", self.default_router)
 
     def _api_operation_from_options(
-        self, methods: list[str], path: str, options: _OperationOptions
+        self, methods: list[str], path: str, options: _OperationKwargs
     ) -> Callable[[TCallable], TCallable]:
-        return self.default_router.api_operation(
-            methods,
-            path,
-            **options
-            .with_default_auth(self.auth)
-            .with_default_permissions(self.permissions)
-            .as_kwargs(),
-        )
-
-    def api_operation(
-        self,
-        methods: list[str],
-        path: str,
-        *,
-        auth: Any = NOT_SET,
-        permissions: Any = NOT_SET,
-        operation_id: str | None = None,
-        summary: str | None = None,
-        description: str | None = None,
-        tags: list[str] | None = None,
-        deprecated: bool | None = None,
-        by_alias: bool | None = None,
-        exclude_unset: bool | None = None,
-        exclude_defaults: bool | None = None,
-        exclude_none: bool | None = None,
-        url_name: str | None = None,
-        include_in_schema: bool = True,
-        openapi_extra: dict[str, Any] | None = None,
-    ) -> Callable[[TCallable], TCallable]:
-        return self._api_operation_from_options(
-            methods,
-            path,
-            _OperationOptions(
-                auth,
-                operation_id,
-                summary,
-                description,
-                tags,
-                deprecated,
-                by_alias,
-                exclude_unset,
-                exclude_defaults,
-                exclude_none,
-                url_name,
-                include_in_schema,
-                openapi_extra,
-                permissions=permissions,
-            ),
-        )
+        if options.get("auth", NOT_SET) is NOT_SET:
+            options["auth"] = self.auth
+        if options.get("permissions", NOT_SET) is NOT_SET:
+            options["permissions"] = self.permissions
+        return self.default_router._api_operation_from_options(methods, path, options)
 
     def add_decorator(
         self,
@@ -256,33 +212,15 @@ class HattoriAPI(_HTTPMethodDecorators):
                 "Cannot add routers after URLs have been generated. "
                 "Add all routers before accessing api.urls"
             )
-        validate_permissions(permissions)
-
-        if isinstance(router, str):
-            router = import_string(router)
-            assert isinstance(router, Router)
-
-        # Check for duplicate router template - require url_name_prefix
-        existing_templates = {
-            registration.router for registration in self._router_registrations
-        }
-        if router in existing_templates and url_name_prefix is None:
-            raise ConfigError(
-                "Router is already mounted to this API. When mounting the same router "
-                "multiple times, you must provide unique url_name_prefix for each mount."
-            )
-
-        # Store registration for later processing during URL generation
-        # This allows child routers to be added after add_router() is called
-        self._router_registrations.append(
-            _RouterRegistration(
-                prefix=prefix,
-                router=router,
-                auth=auth,
-                permissions=permissions,
-                tags=tags,
-                url_name_prefix=url_name_prefix,
-            )
+        _register_router(
+            self._router_registrations,
+            "API",
+            prefix,
+            router,
+            auth=auth,
+            permissions=permissions,
+            tags=tags,
+            url_name_prefix=url_name_prefix,
         )
 
     @property
@@ -388,17 +326,6 @@ class HattoriAPI(_HTTPMethodDecorators):
         if error:
             raise ConfigError(error)
         return reverse(f"{self.urls_namespace}:{name}", kwargs=path_params)
-
-    def _renders_default_json(self) -> bool:
-        # A custom renderer or create_response hook must still see the data.
-        return (
-            type(self.renderer) is JSONRenderer
-            and self.renderer.serialization_mode == "json"
-            and JSONRenderer.render is _DEFAULT_JSON_RENDER
-            and "render" not in vars(self.renderer)
-            and type(self).create_response is _DEFAULT_CREATE_RESPONSE
-            and "create_response" not in vars(self)
-        )
 
     def create_response(
         self,
@@ -551,8 +478,3 @@ class HattoriAPI(_HTTPMethodDecorators):
                 return self._exception_handlers[cls]
 
         return None
-
-
-# Keep the originals so replacing a method on the class also disables direct JSON.
-_DEFAULT_JSON_RENDER = JSONRenderer.render
-_DEFAULT_CREATE_RESPONSE = HattoriAPI.create_response

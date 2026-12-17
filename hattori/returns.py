@@ -21,7 +21,7 @@ from typing import (
 
 from hattori.compatibility.util import UNION_TYPES
 from hattori.errors import ConfigError
-from hattori.responses import APIReturn, resolve_api_return_schema
+from hattori.responses import APIReturn
 
 __all__ = [
     "DeclaredResponse",
@@ -156,7 +156,7 @@ def declared_response(arm: Any, owner: str) -> DeclaredResponse | None:
         )
     if cls is arm:
         try:
-            body = resolve_api_return_schema(cls)
+            body = cls.body_schema()
         except ValueError as e:
             raise ConfigError(str(e)) from e
     else:

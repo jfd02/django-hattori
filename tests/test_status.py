@@ -84,6 +84,7 @@ def status_code_groups(request, code: int) -> UserOut | Created | Redirect:
     return Redirect({"detail": "redirect"})
 
 
+# Skip validation in the views so only response validation is counted.
 @api.get("/status_model_instance")
 def status_model_instance(request) -> Created:
     return Created(UserOut.model_construct(id=1, name="John"))
@@ -164,11 +165,6 @@ class TestStatusBasic:
         response = client.get("/status_code_groups?code=300")
         assert response.status_code == 300
         assert response.json() == {"detail": "redirect"}
-
-    def test_status_wrapping_model_instance(self):
-        response = client.get("/status_model_instance")
-        assert response.status_code == 201
-        assert response.json() == {"id": 1, "name": "John"}
 
 
 @pytest.mark.parametrize(

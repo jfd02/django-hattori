@@ -334,11 +334,11 @@ class Param(FieldInfo):  # type: ignore[misc]
         le: float | None = None,
         min_length: int | None = None,
         max_length: int | None = None,
-        example: Any | None = None,
+        pattern: str | re.Pattern[str] | None = None,
+        example: Any = None,
         examples: dict[str, Any] | None = None,
         deprecated: bool | None = None,
         include_in_schema: bool | None = True,
-        pattern: str | re.Pattern[str] | None = None,
         explode: bool = True,
         **extra: Any,
     ):

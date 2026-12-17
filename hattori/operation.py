@@ -2,13 +2,15 @@ import collections.abc
 import inspect
 from collections import Counter
 from collections.abc import Callable, Generator, Iterator
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import (
     TYPE_CHECKING,
     Annotated,
     Any,
-    ClassVar,
     TypeAliasType,
+    TypedDict,
+    Unpack,
     cast,
     get_args,
     get_origin,
@@ -37,7 +39,7 @@ from hattori.errors import (
     ValidationErrorContext,
 )
 from hattori.params.models import TModels
-from hattori.responses import APIReturn, _core_nodes, _ResponseAdapter, json_default
+from hattori.responses import APIReturn, dump_model
 from hattori.returns import (
     DeclaredResponse,
     DeclaredResponses,
@@ -53,7 +55,7 @@ from hattori.security.base import (
     auth_challenges,
     declared_auth_responses,
 )
-from hattori.security.permissions import validate_permissions
+from hattori.security.permissions import BasePermission, validate_permissions
 from hattori.signature import ViewSignature
 from hattori.streaming import StreamFormat, _serialize_item
 from hattori.utils import await_result, close_unawaited, is_async_callable
@@ -150,6 +152,44 @@ def _reject_unrun_result(result: Any, owner: str) -> None:
     )
 
 
+@dataclass(slots=True)
+class _Refused:
+    permission: BasePermission | None = None
+
+    def exception(self) -> AuthenticationError | AuthorizationError:
+        if self.permission is None:
+            return AuthenticationError()
+        return AuthorizationError(message=self.permission.message)
+
+
+type _CheckCall = tuple[Callable[[], Any], bool]
+type _CheckFailure = APIReturn | HttpResponseBase | _Refused
+
+
+def _call_permission(
+    permission: BasePermission, request: HttpRequest, path_params: dict[str, Any]
+) -> Any:
+    return permission.check(request, **permission.select_path_kwargs(path_params))
+
+
+def _permission_outcome(
+    permission: BasePermission, result: Any
+) -> _CheckFailure | None:
+    """A permission passes, answers the request itself, or refuses it."""
+    owner = f"{type(permission).__name__}.check"
+    _reject_unrun_result(result, owner)
+    if result is True:
+        return None
+    if isinstance(result, (APIReturn, HttpResponseBase)):
+        return result
+    if result is False or result is None:
+        return _Refused(permission)
+    raise ConfigError(
+        f"{owner} returned {type(result).__name__}, which neither allows nor "
+        f"refuses the request: return True, False or None, or a response."
+    )
+
+
 class _ParsedAnnotation:
     __slots__ = ("responses", "stream_format", "stream_status")
 
@@ -161,14 +201,20 @@ class _ParsedAnnotation:
 
 def _find_model_dump_override(schema: Any) -> type | None:
     """The first model in a pydantic core schema that overrides ``model_dump``."""
-    for node in _core_nodes(schema):
-        cls = node.get("cls")
+    if isinstance(schema, dict):
+        cls = schema.get("cls")
         if (
-            node["type"] == "model"
+            schema.get("type") == "model"
             and isinstance(cls, type)
             and getattr(cls, "model_dump", None) is not BaseModel.model_dump
         ):
             return cls
+        schema = list(schema.values())
+    if isinstance(schema, (list, tuple)):
+        for item in schema:
+            found = _find_model_dump_override(item)
+            if found is not None:
+                return found
     return None
 
 
@@ -300,10 +346,6 @@ def _merge_response_schemas(
             continue
         else:
             collected[code] = existing | schema_type
-
-
-class _ResponseSchema(Schema):
-    _body_adapter: ClassVar[_ResponseAdapter | None]
 
 
 class Guard:
@@ -484,140 +526,86 @@ class Guard:
             response["WWW-Authenticate"] = self.auth_challenge
         return response
 
+    def _checks(
+        self, request: HttpRequest, path_params: dict[str, Any]
+    ) -> Generator[_CheckCall, Any, _CheckFailure | None]:
+        """Yield each callback to the execution shell and receive its resolved result."""
+        if self.csrf_exempt:
+            request._hattori_csrf_exempt = True  # type: ignore
+
+        if self.auth_callbacks:
+            for callback, is_async in self.auth_callbacks_with_async:
+                result = yield partial(callback, request), is_async
+                verdict = self._auth_outcome(callback, result)
+                if isinstance(verdict, (APIReturn, HttpResponseBase)):
+                    return verdict
+                if verdict:
+                    request.auth = result  # type: ignore
+                    break
+            else:
+                return _Refused()
+
+        for permission in self.permission_callbacks:
+            call = partial(_call_permission, permission, request, path_params)
+            result = yield call, permission.is_async
+            outcome = _permission_outcome(permission, result)
+            if outcome is not None:
+                return outcome
+        return None  # noqa: B901 - the caller reads the final verdict
+
+    def _auth_outcome(
+        self, callback: Callable[..., Any], result: Any
+    ) -> APIReturn | HttpResponseBase | bool:
+        """An auth callback answers, accepts its principal, or declines."""
+        name = getattr(callback, "__name__", type(callback).__name__)
+        _reject_unrun_result(result, f"Auth {name}")
+        if isinstance(result, (APIReturn, HttpResponseBase)):
+            return result
+        if result:
+            return True
+        if any(callback is never for never in self.auth_never_declining):
+            # Its promise keeps the default 401 out of the spec. The result
+            # itself may hold a credential, so report only its type.
+            raise ConfigError(
+                f"Auth {name} has can_decline=False but returned a falsy "
+                f"{type(result).__name__}. Return a truthy principal or a "
+                f"response, or set can_decline=True."
+            )
+        return False
+
     def _run_checks(
         self,
         request: HttpRequest,
         temporal_response: HttpResponse,
         path_params: dict[str, Any],
     ) -> HttpResponseBase | None:
-        "Runs security checks for each operation"
-        # NOTE: if you change anything in this function - do this also in AsyncOperation
-
-        # Set CSRF exempt status on request so auth handlers can check it
-        if self.csrf_exempt:
-            # _hattori_csrf_exempt is a special flag that tells auth handler to skip CSRF checks
-            request._hattori_csrf_exempt = True  # type: ignore
-
-        # auth:
-        if self.auth_callbacks:
-            error = self._run_authentication(request, temporal_response)
-            if error is not None:
-                return error
-
-        # permissions (run after auth so request.auth is available):
-        if self.permission_callbacks:
-            error = self._run_permissions(request, temporal_response, path_params)
-            if error is not None:
-                return error
-
-        return None
-
-    def _auth_outcome(
-        self,
-        request: HttpRequest,
-        result: Any,
-        temporal_response: HttpResponse,
-        callback: Callable[..., Any],
-    ) -> tuple[HttpResponseBase | None, bool]:
-        """Map an auth callback ``result`` to ``(response, handled)``.
-
-        ``handled`` True means stop looping: either a typed ``APIReturn`` or a
-        response, which short-circuits to that response, or a successful auth
-        whose value is stashed on ``request.auth``. ``handled`` False means this
-        callback declined (returned a falsy value) - try the next one.
-        Truthiness, not ``is not None``, so that ``return key == SECRET``
-        rejects a wrong key. A callback that says it never declines is held to
-        it: a falsy result from it is a misconfiguration.
-        """
-        name = getattr(callback, "__name__", type(callback).__name__)
-        _reject_unrun_result(result, f"Auth {name}")
-        if isinstance(result, (APIReturn, HttpResponseBase)):
-            # Auth answered for itself - a typed error response, or a response
-            # outright, which is no principal - so short-circuit to it instead
-            # of calling the view.
-            return self._result_to_response(request, result, temporal_response), True
-        if result:
-            request.auth = result  # type: ignore
-            return None, True
-        if any(callback is never for never in self.auth_never_declining):
-            # Its promise is what keeps the default 401 out of the spec. The
-            # result is named by its type only: it may hold a credential.
-            raise ConfigError(
-                f"Auth {name} has can_decline=False but returned a falsy "
-                f"{type(result).__name__}. Return a truthy principal or a "
-                f"response, or set can_decline=True."
-            )
-        return None, False
-
-    def _run_authentication(
-        self, request: HttpRequest, temporal_response: HttpResponse
-    ) -> HttpResponseBase | None:
-        for callback, _ in self.auth_callbacks_with_async:
+        checks = self._checks(request, path_params)
+        result = None
+        while True:
             try:
-                result = callback(request)
+                call, _ = checks.send(result)
+            except StopIteration as done:
+                failure = done.value
+                break
+            try:
+                result = call()
                 if inspect.isawaitable(result):
                     result = async_to_sync(await_result)(result)
             except Exception as exc:
                 return self._on_exception(request, exc)
-
-            outcome, handled = self._auth_outcome(
-                request, result, temporal_response, callback
-            )
-            if handled:
-                return outcome
-        return self._on_exception(request, AuthenticationError())
-
-    def _permission_outcome(
-        self,
-        request: HttpRequest,
-        result: Any,
-        temporal_response: HttpResponse,
-        permission: Any,
-    ) -> HttpResponseBase | None:
-        """Map a permission ``check`` result to a short-circuit response (or None).
-
-        ``True`` means pass; ``False`` or ``None`` is a ``403`` using the
-        permission's ``message``; an ``APIReturn`` or a response short-circuits
-        to that response. Anything else is no verdict - an uncalled method and
-        a ``(False, "reason")`` tuple are both truthy - so it is refused as a
-        misconfiguration rather than read as a pass.
-        """
-        owner = f"{type(permission).__name__}.check"
-        _reject_unrun_result(result, owner)
-        if isinstance(result, (APIReturn, HttpResponseBase)):
-            return self._result_to_response(request, result, temporal_response)
-        if result is True:
+        if failure is None:
             return None
-        if result is False or result is None:
-            return self._on_exception(
-                request, AuthorizationError(message=permission.message)
-            )
-        raise ConfigError(
-            f"{owner} returned {type(result).__name__}, which neither allows nor "
-            f"refuses the request: return True, False or None, or a response."
-        )
+        return self._answer_check(request, failure, temporal_response)
 
-    def _run_permissions(
+    def _answer_check(
         self,
         request: HttpRequest,
+        failure: _CheckFailure,
         temporal_response: HttpResponse,
-        path_params: dict[str, Any],
-    ) -> HttpResponseBase | None:
-        for permission in self.permission_callbacks:
-            try:
-                kwargs = permission.select_path_kwargs(path_params)
-                result = permission.check(request, **kwargs)
-                if inspect.isawaitable(result):
-                    result = async_to_sync(await_result)(result)
-            except Exception as exc:
-                return self._on_exception(request, exc)
-
-            outcome = self._permission_outcome(
-                request, result, temporal_response, permission
-            )
-            if outcome is not None:
-                return outcome
-        return None
+    ) -> HttpResponseBase:
+        if isinstance(failure, _Refused):
+            return self._on_exception(request, failure.exception())
+        return self._result_to_response(request, failure, temporal_response)
 
     def _escaped_exception(self, request: HttpRequest, exc: Exception) -> HttpResponse:
         """Answer an exception that got out of the checks or of ``run``.
@@ -688,25 +676,11 @@ class Guard:
         # dumped through it, so only the fields that type declares go out. An
         # instance of the declared model, or of a subclass, passes validation
         # as is; it is never dumped by its own class.
-        adapter = getattr(response_model, "_body_adapter", None)
-        if adapter is None:
-            model = response_model.model_validate({"response": result}, context=ctx)
-            result = self._dump_model(model, ctx)
-        else:
-            value = adapter.validator.validate_python(result, context=ctx)
-            if self.exclude_none and value is None:
-                return self.api.create_response(
-                    request, None, temporal_response=temporal_response
-                )
-            if adapter.direct_json and self.api._renders_default_json():
-                temporal_response.content = self._dump(
-                    adapter.serializer.to_json, value, ctx, "json"
-                )
-                return temporal_response
-            mode = getattr(self.api.renderer, "serialization_mode", "python")
-            result = self._dump(
-                partial(adapter.serializer.to_python, mode=mode), value, ctx, mode
-            )
+        validated_object = response_model.model_validate(
+            {"response": result}, context=ctx
+        )
+
+        result = self._dump_model(validated_object, ctx)
         return self.api.create_response(
             request, result, temporal_response=temporal_response
         )
@@ -720,33 +694,30 @@ class Guard:
             if stream
             else getattr(self.api.renderer, "serialization_mode", "python")
         )
-        dump = partial(model.__pydantic_serializer__.to_python, mode=mode)
-        # Excluding None can omit the wrapper field itself.
-        return self._dump(dump, model, ctx, mode).get("response")
-
-    def _dump(
-        self, dump: Callable[..., Any], value: Any, ctx: dict[str, Any], mode: str
-    ) -> Any:
-        return dump(
-            value,
-            # Refuse values that bypassed validation (e.g. model_construct).
-            # A serializer warning could otherwise expose undeclared fields.
+        dumped: dict[str, Any] = dump_model(
+            model,
+            mode,
+            # An instance passes validation as is, so a value it holds that
+            # never went through validation (model_construct, or assignment
+            # without validate_assignment) reaches the serializer unchecked.
+            # Pydantic would only warn and write it out whole, fields the
+            # declared type does not have included. Refuse it instead.
             warnings="error",
-            fallback=json_default if mode == "json" else None,
             context=ctx,
             by_alias=self.by_alias,
             exclude_unset=self.exclude_unset,
             exclude_defaults=self.exclude_defaults,
             exclude_none=self.exclude_none,
         )
+        # The exclusions are for what the response holds. A response that is
+        # itself None is left out with them, and is still the response.
+        return dumped.get("response")
 
     def _create_response_model(self, response_param: Any) -> type[Schema] | None:
         if response_param is None:
             return None
         attrs = {"__annotations__": {"response": response_param}}
-        model: type[_ResponseSchema] = type(
-            "HattoriResponseSchema", (_ResponseSchema,), attrs
-        )
+        model: type[Schema] = type("HattoriResponseSchema", (Schema,), attrs)
         # Responses are dumped by the declared type's pydantic serializer, which
         # never calls model_dump. Refuse an override rather than ignore it.
         overriding = _find_model_dump_override(model.__pydantic_core_schema__)
@@ -758,8 +729,42 @@ class Guard:
                 f"would be ignored. Use @model_serializer or Field(exclude=True) "
                 f"to shape the output instead."
             )
-        model._body_adapter = _ResponseAdapter.from_model(model)
         return model
+
+
+class _OperationKwargs(TypedDict, total=False):
+    auth: Any
+    permissions: Any
+    operation_id: str | None
+    summary: str | None
+    description: str | None
+    tags: list[str] | None
+    deprecated: bool | None
+    by_alias: bool | None
+    exclude_unset: bool | None
+    exclude_defaults: bool | None
+    exclude_none: bool | None
+    url_name: str | None
+    include_in_schema: bool
+    openapi_extra: dict[str, Any] | None
+
+
+@dataclass(frozen=True, kw_only=True)
+class _OperationOptions:
+    auth: Any = NOT_SET
+    permissions: Any = NOT_SET
+    operation_id: str | None = None
+    summary: str | None = None
+    description: str | None = None
+    tags: list[str] | None = None
+    deprecated: bool | None = None
+    by_alias: bool | None = None
+    exclude_unset: bool | None = None
+    exclude_defaults: bool | None = None
+    exclude_none: bool | None = None
+    url_name: str | None = None
+    include_in_schema: bool = True
+    openapi_extra: dict[str, Any] | None = None
 
 
 class Operation(Guard):
@@ -769,37 +774,20 @@ class Operation(Guard):
         methods: list[str],
         view_func: Callable[..., Any],
         *,
-        auth: collections.abc.Sequence[Callable[..., Any]]
-        | Callable[..., Any]
-        | NOT_SET_TYPE
-        | None = NOT_SET,
-        permissions: collections.abc.Sequence[Any]
-        | Any
-        | NOT_SET_TYPE
-        | None = NOT_SET,
-        operation_id: str | None = None,
-        summary: str | None = None,
-        description: str | None = None,
-        tags: list[str] | None = None,
-        deprecated: bool | None = None,
-        by_alias: bool | None = None,
-        exclude_unset: bool | None = None,
-        exclude_defaults: bool | None = None,
-        exclude_none: bool | None = None,
-        include_in_schema: bool = True,
-        url_name: str | None = None,
-        openapi_extra: dict[str, Any] | None = None,
+        _options: _OperationOptions = _OperationOptions(),
+        **overrides: Unpack[_OperationKwargs],
     ) -> None:
+        options = replace(_options, **overrides) if overrides else _options
         self.is_async = False
         self.path: str = path
         self.methods: list[str] = methods
         self.view_func: Callable[..., Any] = view_func
-        if url_name is not None:
-            self.url_name = url_name
+        if options.url_name is not None:
+            self.url_name = options.url_name
 
         # Refused before the view is read: reading its return type settles the
         # bodies of the errors it names.
-        validate_permissions(permissions)
+        validate_permissions(options.permissions)
 
         self.signature = ViewSignature(self.path, self.view_func)
         self.models: TModels = self.signature.models
@@ -811,14 +799,14 @@ class Operation(Guard):
         self._stream_status: int | None = parsed.stream_status
 
         super().__init__(
-            auth=auth,
-            permissions=permissions,
+            auth=options.auth,
+            permissions=options.permissions,
             csrf_exempt=getattr(view_func, "csrf_exempt", False),
             responses=parsed.responses,
-            by_alias=by_alias or False,
-            exclude_unset=exclude_unset or False,
-            exclude_defaults=exclude_defaults or False,
-            exclude_none=exclude_none or False,
+            by_alias=options.by_alias or False,
+            exclude_unset=options.exclude_unset or False,
+            exclude_defaults=options.exclude_defaults or False,
+            exclude_none=options.exclude_none or False,
         )
 
         if need_to_fix_request_files(methods, self.models):
@@ -828,13 +816,15 @@ class Operation(Guard):
                 f"Please add '{FIX_MIDDLEWARE_PATH}' to settings.MIDDLEWARE"
             )
 
-        self.operation_id = operation_id
-        self.summary = summary or self.view_func.__name__.title().replace("_", " ")
-        self.description = description or self.signature.docstring
-        self.tags = tags
-        self.deprecated = deprecated
-        self.include_in_schema = include_in_schema
-        self.openapi_extra = openapi_extra
+        self.operation_id = options.operation_id
+        self.summary = options.summary or self.view_func.__name__.title().replace(
+            "_", " "
+        )
+        self.description = options.description or self.signature.docstring
+        self.tags = options.tags
+        self.deprecated = options.deprecated
+        self.include_in_schema = options.include_in_schema
+        self.openapi_extra = options.openapi_extra
 
         if hasattr(view_func, "_hattori_contribute_to_operation"):
             # Allow 3rd party code to contribute to the operation behavior
@@ -927,13 +917,10 @@ class Operation(Guard):
         if error is not None:
             return error
         try:
-            values = self._get_values(request, kw, temporal_response)
-            if self.stream_format:
-                self._set_stream_status(temporal_response)
-            result = self.view_func(request, **values)
-            if self.stream_format:
-                return self._stream_response(request, result, temporal_response)
-            return self._result_to_response(request, result, temporal_response)
+            result = self._call_view(request, kw, temporal_response)
+            return self._render_result(
+                request, result, temporal_response, self._stream_response
+            )
         except Exception as e:
             self._add_wraps_hint(e)
             return self._on_exception(request, e)
@@ -944,34 +931,35 @@ class Operation(Guard):
             msg = f"{exc.args[0]}: {msg}" if exc.args else msg
             exc.args = (msg,) + exc.args[1:]
 
-    def _copy_temporal_response(
-        self, temporal_response: HttpResponse, response: StreamingHttpResponse
-    ) -> None:
-        for key, value in temporal_response.items():
-            if key.lower() != "content-type":
-                response[key] = value
-        for cookie_name, cookie in temporal_response.cookies.items():
-            response.cookies[cookie_name] = cookie
+    def _call_view(
+        self,
+        request: HttpRequest,
+        path_params: dict[str, Any],
+        temporal_response: HttpResponse,
+    ) -> Any:
+        values = self._get_values(request, path_params, temporal_response)
+        if self._stream_status is not None:
+            # The view can override the stream's declared status before yielding.
+            temporal_response.status_code = self._stream_status
+        return self.view_func(request, **values)
 
-    def _set_stream_status(self, temporal_response: HttpResponse) -> None:
-        """Start the response on the status the stream is declared under.
-
-        ``Created[JSONL[Item]]`` streams as a 201. Set before the view runs, so
-        that one which sets a status of its own still has the last word.
-        """
-        assert self._stream_status is not None
-        temporal_response.status_code = self._stream_status
-
-    def _unwrap_stream(self, result: Any) -> Any:
-        """``result`` without the response its stream is declared in.
-
-        A stream declared as ``Created[JSONL[Item]]`` may be returned as
-        ``Created(items())``. No other response shares the stream's status, so
-        one returned under it is the stream.
-        """
-        if isinstance(result, APIReturn) and type(result).code == self._stream_status:
-            return result.value
-        return result
+    def _render_result[T](
+        self,
+        request: HttpRequest,
+        result: Any,
+        temporal_response: HttpResponse,
+        stream_response: Callable[[HttpRequest, Any, HttpResponse], T],
+    ) -> HttpResponseBase | T:
+        if self.stream_format:
+            # A stream declared as Created[JSONL[Item]] may be wrapped in Created.
+            if (
+                isinstance(result, APIReturn)
+                and type(result).code == self._stream_status
+            ):
+                result = result.value
+            if not isinstance(result, (APIReturn, HttpResponseBase)):
+                return stream_response(request, result, temporal_response)
+        return self._result_to_response(request, result, temporal_response)
 
     def _create_streaming_response(
         self, content: Any, temporal_response: HttpResponse
@@ -984,18 +972,29 @@ class Operation(Guard):
         )
         for key, value in self.stream_format.response_headers().items():
             response[key] = value
+        for key, value in temporal_response.items():
+            if key.lower() != "content-type":
+                response[key] = value
+        for cookie_name, cookie in temporal_response.cookies.items():
+            response.cookies[cookie_name] = cookie
         return response
 
-    def _validate_stream_item(
-        self, item: Any, request: HttpRequest, ctx: dict[str, Any]
-    ) -> str:
-        """Validate a single stream item and return serialized JSON string."""
-        assert self.stream_item_model is not None
-        validated = self.stream_item_model.model_validate(
-            {"response": item}, context=ctx
-        )
+    def _stream_encoder(
+        self, request: HttpRequest, temporal_response: HttpResponse
+    ) -> Callable[[Any], str]:
+        # Capture the status after priming, when headers are ready to be sent.
+        ctx = {"request": request, "response_status": temporal_response.status_code}
+        model = self.stream_item_model
+        fmt = self.stream_format
+        assert fmt is not None
 
-        return _serialize_item(self._dump_model(validated, ctx, stream=True))
+        def encode(item: Any) -> str:
+            assert model is not None
+            validated = model.model_validate({"response": item}, context=ctx)
+            data = self._dump_model(validated, ctx, stream=True)
+            return fmt.format_chunk(_serialize_item(data))
+
+        return encode
 
     def _stream_response(
         self,
@@ -1003,23 +1002,7 @@ class Operation(Guard):
         generator: Any,
         temporal_response: HttpResponse,
     ) -> HttpResponseBase:
-        """Create a StreamingHttpResponse from a sync generator.
-
-        Unless the view answered with one of the other responses it declares
-        beside the stream, which is then sent as any operation's would be.
-        """
-        assert self.stream_format is not None
-        fmt = self.stream_format
-        generator = self._unwrap_stream(generator)
-        if isinstance(generator, (APIReturn, HttpResponseBase)):
-            return self._result_to_response(request, generator, temporal_response)
-
-        # Prime the generator up to its first yield (running the view body up to
-        # that point) so any headers/cookies/status it sets before streaming are
-        # captured now. WSGI flushes the status line and headers *before* iterating
-        # the body, so they must be copied onto the response before it is returned —
-        # copying them when the generator finishes is too late to reach the client.
-        # Headers set mid-stream cannot be honored; this is documented behavior.
+        """Prime the stream before the server commits its status, headers and cookies."""
         try:
             first_item = next(generator)
         except StopIteration as stop:
@@ -1029,21 +1012,18 @@ class Operation(Guard):
                 return self._result_to_response(request, stop.value, temporal_response)
             first_item = _NO_FIRST_ITEM
 
-        # Built after priming so a status set before the first yield is reflected.
-        ctx = {"request": request, "response_status": temporal_response.status_code}
+        encode = self._stream_encoder(request, temporal_response)
 
         def content_iter() -> Generator[str]:
             if first_item is _NO_FIRST_ITEM:
                 return
-            yield fmt.format_chunk(self._validate_stream_item(first_item, request, ctx))
+            yield encode(first_item)
             for item in generator:
-                yield fmt.format_chunk(self._validate_stream_item(item, request, ctx))
+                yield encode(item)
 
-        response = self._create_streaming_response(
+        return self._create_streaming_response(
             _StreamContent(content_iter(), generator), temporal_response
         )
-        self._copy_temporal_response(temporal_response, response)
-        return response
 
     def _get_values(
         self, request: HttpRequest, path_params: Any, temporal_response: HttpResponse
@@ -1075,23 +1055,20 @@ class AsyncOperation(Operation):
 
     async def run(self, request: HttpRequest, **kw: Any) -> HttpResponseBase:  # type: ignore
         temporal_response = self.api.create_temporal_response(request)
-        error = await self._run_checks(request, temporal_response, kw)
+        error = await self._arun_checks(request, temporal_response, kw)
         if error is not None:
             return error
         try:
-            values = self._get_values(request, kw, temporal_response)
-            if self.stream_format:
-                self._set_stream_status(temporal_response)
-                result = self.view_func(request, **values)
-                if inspect.isawaitable(result):
-                    # No async generator but a coroutine: it returns the
-                    # stream, or one of the other responses declared beside it.
-                    result = await result
-                return await self._async_stream_response(
-                    request, result, temporal_response
-                )
-            result = await self.view_func(request, **values)
-            return self._result_to_response(request, result, temporal_response)
+            result = self._call_view(request, kw, temporal_response)
+            # A streaming view can be an async generator or a coroutine returning one.
+            if not self.stream_format or inspect.isawaitable(result):
+                result = await result
+            response = self._render_result(
+                request, result, temporal_response, self._async_stream_response
+            )
+            if isinstance(response, HttpResponseBase):
+                return response
+            return await response
         except Exception as e:
             self._add_wraps_hint(e)
             return await self._aon_exception(request, e)
@@ -1108,30 +1085,8 @@ class AsyncOperation(Operation):
         generator: Any,
         temporal_response: HttpResponse,
     ) -> HttpResponseBase:
-        """Create a StreamingHttpResponse from an async generator.
-
-        Unless the view answered with one of the other responses it declares
-        beside the stream. An async generator cannot return a value, so it is
-        only a view that returns its stream which can.
-        """
-        assert self.stream_format is not None
-        fmt = self.stream_format
-        generator = self._unwrap_stream(generator)
-        if isinstance(generator, (APIReturn, HttpResponseBase)):
-            return self._result_to_response(request, generator, temporal_response)
-
-        # Prime the generator up to its first yield so headers/cookies/status the
-        # view sets before streaming are captured now. ASGI flushes the response
-        # start (status + headers) before iterating the body, so they must be copied
-        # onto the response before it is returned. Headers set mid-stream cannot be
-        # honored; this is documented behavior.
-        try:
-            first_item = await anext(generator)
-        except StopAsyncIteration:
-            first_item = _NO_FIRST_ITEM
-
-        # Built after priming so a status set before the first yield is reflected.
-        ctx = {"request": request, "response_status": temporal_response.status_code}
+        first_item = await anext(generator, _NO_FIRST_ITEM)
+        encode = self._stream_encoder(request, temporal_response)
 
         async def content_iter() -> Any:
             # Django has no way to close an async stream's content, so the
@@ -1140,95 +1095,45 @@ class AsyncOperation(Operation):
             try:
                 if first_item is _NO_FIRST_ITEM:
                     return
-                yield fmt.format_chunk(
-                    self._validate_stream_item(first_item, request, ctx)
-                )
+                yield encode(first_item)
                 async for item in generator:
-                    yield fmt.format_chunk(
-                        self._validate_stream_item(item, request, ctx)
-                    )
+                    yield encode(item)
             finally:
                 aclose = getattr(generator, "aclose", None)
                 if aclose is not None:
                     await aclose()
 
-        response = self._create_streaming_response(content_iter(), temporal_response)
-        self._copy_temporal_response(temporal_response, response)
-        return response
+        return self._create_streaming_response(content_iter(), temporal_response)
 
-    async def _run_checks(  # type: ignore
+    async def _arun_checks(
         self,
         request: HttpRequest,
         temporal_response: HttpResponse,
         path_params: dict[str, Any],
     ) -> HttpResponseBase | None:
-        "Runs security checks for each operation"
-        # NOTE: if you change anything in this function - do this also in Sync Operation
-
-        # Set CSRF exempt status on request so auth handlers can check it
-        if self.csrf_exempt:
-            request._hattori_csrf_exempt = True  # type: ignore
-
-        # auth:
-        if self.auth_callbacks:
-            error = await self._run_authentication(request, temporal_response)
-            if error is not None:
-                return error
-
-        # permissions (run after auth so request.auth is available):
-        if self.permission_callbacks:
-            error = await self._run_permissions(request, temporal_response, path_params)
-            if error is not None:
-                return error
-
-        return None
-
-    async def _run_authentication(  # type: ignore
-        self, request: HttpRequest, temporal_response: HttpResponse
-    ) -> HttpResponseBase | None:
-        for callback, is_async in self.auth_callbacks_with_async:
+        checks = self._checks(request, path_params)
+        result = None
+        while True:
+            try:
+                call, is_async = checks.send(result)
+            except StopIteration as done:
+                failure = done.value
+                break
             try:
                 if is_async:
-                    result = callback(request)
+                    result = call()
                 else:
-                    result = await sync_to_async(callback)(request)
+                    result = await sync_to_async(call)()
                 if inspect.isawaitable(result):
                     result = await result
             except Exception as exc:
                 return await self._aon_exception(request, exc)
-
-            outcome, handled = self._auth_outcome(
-                request, result, temporal_response, callback
-            )
-            if handled:
-                return outcome
-        return await self._aon_exception(request, AuthenticationError())
-
-    async def _run_permissions(  # type: ignore
-        self,
-        request: HttpRequest,
-        temporal_response: HttpResponse,
-        path_params: dict[str, Any],
-    ) -> HttpResponseBase | None:
-        for permission in self.permission_callbacks:
-            try:
-                kwargs = permission.select_path_kwargs(path_params)
-                if permission.is_async:
-                    result = permission.check(request, **kwargs)
-                else:
-                    result = await sync_to_async(permission.check)(request, **kwargs)
-                if inspect.isawaitable(result):
-                    result = await result
-            except Exception as exc:
-                return await self._aon_exception(request, exc)
-
-            # A refusal is answered by a handler too.
-            outcome = await sync_to_async(self._permission_outcome)(
-                request, result, temporal_response, permission
-            )
-            if outcome is not None:
-                return outcome
-        return None
+        if failure is None:
+            return None
+        # Both exception handlers and typed short-circuit renderers can use the ORM.
+        return await sync_to_async(self._answer_check)(
+            request, failure, temporal_response
+        )
 
 
 class PathView:
@@ -1243,27 +1148,18 @@ class PathView:
         path: str,
         methods: list[str],
         view_func: Callable[..., Any],
-        *,
-        auth: collections.abc.Sequence[Callable[..., Any]]
-        | Callable[..., Any]
-        | NOT_SET_TYPE
-        | None = NOT_SET,
-        permissions: collections.abc.Sequence[Any]
-        | Any
-        | NOT_SET_TYPE
-        | None = NOT_SET,
-        operation_id: str | None = None,
-        summary: str | None = None,
-        description: str | None = None,
-        tags: list[str] | None = None,
-        deprecated: bool | None = None,
-        by_alias: bool | None = None,
-        exclude_unset: bool | None = None,
-        exclude_defaults: bool | None = None,
-        exclude_none: bool | None = None,
-        url_name: str | None = None,
-        include_in_schema: bool = True,
-        openapi_extra: dict[str, Any] | None = None,
+        **options: Unpack[_OperationKwargs],
+    ) -> Operation:
+        return self._add_operation(
+            path, methods, view_func, _OperationOptions(**options)
+        )
+
+    def _add_operation(
+        self,
+        path: str,
+        methods: list[str],
+        view_func: Callable[..., Any],
+        options: _OperationOptions,
     ) -> Operation:
         # Django names a request's method in capitals, whatever case it is
         # declared in here.
@@ -1274,33 +1170,15 @@ class PathView:
                 f"Duplicate method(s) {sorted(duplicate_methods)} for path '{path}'"
             )
 
-        if url_name:
-            self.url_name = url_name
+        if options.url_name:
+            self.url_name = options.url_name
 
         OperationClass = Operation
         if is_async_callable(view_func) or inspect.isasyncgenfunction(view_func):
             self.is_async = True
             OperationClass = AsyncOperation
 
-        operation = OperationClass(
-            path,
-            methods,
-            view_func,
-            auth=auth,
-            permissions=permissions,
-            operation_id=operation_id,
-            summary=summary,
-            description=description,
-            tags=tags,
-            deprecated=deprecated,
-            by_alias=by_alias,
-            exclude_unset=exclude_unset,
-            exclude_defaults=exclude_defaults,
-            exclude_none=exclude_none,
-            include_in_schema=include_in_schema,
-            url_name=url_name,
-            openapi_extra=openapi_extra,
-        )
+        operation = OperationClass(path, methods, view_func, _options=options)
 
         self.operations.append(operation)
         for method in methods:

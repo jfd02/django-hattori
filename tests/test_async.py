@@ -4,9 +4,10 @@ from functools import wraps
 import pytest
 from django.core.exceptions import PermissionDenied
 
-from hattori import BasePermission, HattoriAPI, Schema
+from hattori import APIReturn, BasePermission, HattoriAPI, Schema
 from hattori.decorators import decorate_view
 from hattori.errors import HttpError
+from hattori.renderers import BaseRenderer
 from hattori.security import APIKeyQuery
 from hattori.testing import TestAsyncClient
 
@@ -178,3 +179,39 @@ async def test_exception_handlers_never_run_on_the_event_loop():
 
     assert answered == [405, 403, 403, 409, 403, 401, 403, 403, 403]
     assert on_loop == [False] * len(answered)
+
+
+@pytest.mark.asyncio
+async def test_auth_and_permission_short_circuits_render_off_the_event_loop():
+    class Denied(APIReturn[str]):
+        code = 403
+
+    class Renderer(BaseRenderer):
+        media_type = "text/plain"
+
+        def render(self, request, data, *, response_status):
+            assert not _on_event_loop()
+            return data
+
+    async def auth(request) -> Denied:
+        return Denied("auth")
+
+    class Refuses(BasePermission):
+        async def check(self, request) -> Denied:
+            return Denied("permission")
+
+    api = HattoriAPI(renderer=Renderer())
+
+    @api.get("/auth", auth=auth)
+    async def authenticated(request) -> str:
+        pytest.fail("Auth already answered the request")
+
+    @api.get("/permission", permissions=[Refuses()])
+    async def permitted(request) -> str:
+        pytest.fail("Permission already answered the request")
+
+    client = TestAsyncClient(api)
+    for guard in ("auth", "permission"):
+        response = await client.get(f"/{guard}")
+        assert response.status_code == 403
+        assert response.content == guard.encode()

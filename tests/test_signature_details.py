@@ -3,6 +3,7 @@ import typing
 import pytest
 
 from hattori.signature.details import is_collection_type
+from hattori.signature.utils import make_forwardref
 
 
 @pytest.mark.parametrize(
@@ -39,3 +40,10 @@ from hattori.signature.details import is_collection_type
 )
 def test_is_collection_type_returns(annotation: typing.Any, expected: bool):
     assert is_collection_type(annotation) is expected
+
+
+def test_forward_references_use_the_view_namespace_and_defer_missing_names():
+    annotation = "list['Payload']"
+    assert make_forwardref(annotation, {}) == typing.ForwardRef(annotation)
+    assert make_forwardref(annotation, {"Payload": int}) == list[int]
+    assert make_forwardref("None", {}) is type(None)

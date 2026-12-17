@@ -14,6 +14,7 @@ That coupling is the user's to own, not the framework's.
 
 from enum import Enum
 from typing import (
+    TYPE_CHECKING,
     Any,
     Literal,
     dataclass_transform,
@@ -24,8 +25,6 @@ from typing import (
 
 import pydantic
 from pydantic import BaseModel, ConfigDict, Field
-from pydantic._internal._core_utils import CoreSchemaField, CoreSchemaOrField
-from pydantic._internal._model_construction import ModelMetaclass
 from pydantic.json_schema import (
     DEFAULT_REF_TEMPLATE,
     CoreRef,
@@ -34,6 +33,21 @@ from pydantic.json_schema import (
     JsonSchemaMode,
     JsonSchemaValue,
 )
+from pydantic_core import core_schema
+
+if TYPE_CHECKING:
+    from pydantic._internal._model_construction import ModelMetaclass
+else:
+    ModelMetaclass = type(BaseModel)
+
+
+type CoreSchemaField = (
+    core_schema.ModelField
+    | core_schema.DataclassField
+    | core_schema.TypedDictField
+    | core_schema.ComputedField
+)
+
 
 pydantic_version = list(map(int, pydantic.VERSION.split(".")[:2]))
 
@@ -94,7 +108,9 @@ class _SchemaNames(GenerateJsonSchema):
             return model.__name__
         return None
 
-    def generate_inner(self, schema: CoreSchemaOrField) -> JsonSchemaValue:
+    def generate_inner(
+        self, schema: core_schema.CoreSchema | CoreSchemaField
+    ) -> JsonSchemaValue:
         if "ref" in schema and (name := self._component_name(schema)):
             self._prefer_name(CoreRef(schema["ref"]), name)  # type: ignore[typeddict-item]
         return super().generate_inner(schema)

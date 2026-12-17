@@ -1,10 +1,11 @@
 import collections.abc
 import re
 from collections.abc import Callable
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, replace
 from typing import (
     TYPE_CHECKING,
     Any,
+    Unpack,
 )
 
 from django.urls import URLPattern
@@ -14,7 +15,7 @@ from django.utils.module_loading import import_string
 from hattori.constants import NOT_SET
 from hattori.decorators import DecoratorMode
 from hattori.errors import ConfigError
-from hattori.operation import PathView
+from hattori.operation import PathView, _OperationKwargs, _OperationOptions
 from hattori.security.permissions import validate_permissions
 from hattori.types import TCallable
 from hattori.utils import normalize_path, replace_path_param_notation
@@ -117,36 +118,37 @@ class _RouterRegistration:
         return mounts
 
 
-@dataclass(frozen=True)
-class _OperationOptions:
-    auth: Any = NOT_SET
-    operation_id: str | None = None
-    summary: str | None = None
-    description: str | None = None
-    tags: list[str] | None = None
-    deprecated: bool | None = None
-    by_alias: bool | None = None
-    exclude_unset: bool | None = None
-    exclude_defaults: bool | None = None
-    exclude_none: bool | None = None
-    url_name: str | None = None
-    include_in_schema: bool = True
-    openapi_extra: dict[str, Any] | None = None
-    permissions: Any = NOT_SET
+def _register_router(
+    registrations: list[_RouterRegistration],
+    parent: str,
+    prefix: str,
+    router: Router | str,
+    *,
+    auth: Any,
+    permissions: Any,
+    tags: list[str] | None,
+    url_name_prefix: str | None,
+) -> None:
+    validate_permissions(permissions)
+    if isinstance(router, str):
+        router = import_string(router)
+        assert isinstance(router, Router)
 
-    def with_default_auth(self, auth: Any) -> _OperationOptions:
-        if self.auth is not NOT_SET:
-            return self
-        return replace(self, auth=auth)
-
-    def with_default_permissions(self, permissions: Any) -> _OperationOptions:
-        if self.permissions is not NOT_SET:
-            return self
-        return replace(self, permissions=permissions)
-
-    def as_kwargs(self) -> dict[str, Any]:
-        # Shallow on purpose: asdict() would deep-copy values such as auth objects.
-        return {f.name: getattr(self, f.name) for f in fields(self)}
+    if url_name_prefix is None and any(r.router == router for r in registrations):
+        raise ConfigError(
+            f"Router is already mounted to this {parent}. When mounting the same router "
+            "multiple times, you must provide unique url_name_prefix for each mount."
+        )
+    registrations.append(
+        _RouterRegistration(
+            prefix,
+            router,
+            auth=auth,
+            permissions=permissions,
+            tags=tags,
+            url_name_prefix=url_name_prefix,
+        )
+    )
 
 
 class BoundRouter:
@@ -267,237 +269,47 @@ def _url_patterns(
 
 
 class _HTTPMethodDecorators:
-    """
-    The per-method operation decorators shared by HattoriAPI and Router.
-
-    Each one dispatches to _api_operation_from_options(), which the subclass
-    implements to register the operation.
-    """
+    """Operation decorators shared by HattoriAPI and Router."""
 
     def _api_operation_from_options(
-        self, methods: list[str], path: str, options: _OperationOptions
+        self, methods: list[str], path: str, options: _OperationKwargs
     ) -> Callable[[TCallable], TCallable]:
         raise NotImplementedError  # pragma: no cover
 
-    def get(
-        self,
-        path: str,
-        *,
-        auth: Any = NOT_SET,
-        permissions: Any = NOT_SET,
-        operation_id: str | None = None,
-        summary: str | None = None,
-        description: str | None = None,
-        tags: list[str] | None = None,
-        deprecated: bool | None = None,
-        by_alias: bool | None = None,
-        exclude_unset: bool | None = None,
-        exclude_defaults: bool | None = None,
-        exclude_none: bool | None = None,
-        url_name: str | None = None,
-        include_in_schema: bool = True,
-        openapi_extra: dict[str, Any] | None = None,
+    def api_operation(
+        self, methods: list[str], path: str, **options: Unpack[_OperationKwargs]
     ) -> Callable[[TCallable], TCallable]:
-        """
-        `GET` operation. See <a href="../operations-parameters">operations
-        parameters</a> reference.
-        """
-        return self._api_operation_from_options(
-            ["GET"],
-            path,
-            _OperationOptions(
-                auth,
-                operation_id,
-                summary,
-                description,
-                tags,
-                deprecated,
-                by_alias,
-                exclude_unset,
-                exclude_defaults,
-                exclude_none,
-                url_name,
-                include_in_schema,
-                openapi_extra,
-                permissions=permissions,
-            ),
-        )
+        return self._api_operation_from_options(methods, path, options)
+
+    def get(
+        self, path: str, **options: Unpack[_OperationKwargs]
+    ) -> Callable[[TCallable], TCallable]:
+        """Register a GET operation."""
+        return self._api_operation_from_options(["GET"], path, options)
 
     def post(
-        self,
-        path: str,
-        *,
-        auth: Any = NOT_SET,
-        permissions: Any = NOT_SET,
-        operation_id: str | None = None,
-        summary: str | None = None,
-        description: str | None = None,
-        tags: list[str] | None = None,
-        deprecated: bool | None = None,
-        by_alias: bool | None = None,
-        exclude_unset: bool | None = None,
-        exclude_defaults: bool | None = None,
-        exclude_none: bool | None = None,
-        url_name: str | None = None,
-        include_in_schema: bool = True,
-        openapi_extra: dict[str, Any] | None = None,
+        self, path: str, **options: Unpack[_OperationKwargs]
     ) -> Callable[[TCallable], TCallable]:
-        """
-        `POST` operation. See <a href="../operations-parameters">operations
-        parameters</a> reference.
-        """
-        return self._api_operation_from_options(
-            ["POST"],
-            path,
-            _OperationOptions(
-                auth,
-                operation_id,
-                summary,
-                description,
-                tags,
-                deprecated,
-                by_alias,
-                exclude_unset,
-                exclude_defaults,
-                exclude_none,
-                url_name,
-                include_in_schema,
-                openapi_extra,
-                permissions=permissions,
-            ),
-        )
+        """Register a POST operation."""
+        return self._api_operation_from_options(["POST"], path, options)
 
     def delete(
-        self,
-        path: str,
-        *,
-        auth: Any = NOT_SET,
-        permissions: Any = NOT_SET,
-        operation_id: str | None = None,
-        summary: str | None = None,
-        description: str | None = None,
-        tags: list[str] | None = None,
-        deprecated: bool | None = None,
-        by_alias: bool | None = None,
-        exclude_unset: bool | None = None,
-        exclude_defaults: bool | None = None,
-        exclude_none: bool | None = None,
-        url_name: str | None = None,
-        include_in_schema: bool = True,
-        openapi_extra: dict[str, Any] | None = None,
+        self, path: str, **options: Unpack[_OperationKwargs]
     ) -> Callable[[TCallable], TCallable]:
-        """
-        `DELETE` operation. See <a href="../operations-parameters">operations
-        parameters</a> reference.
-        """
-        return self._api_operation_from_options(
-            ["DELETE"],
-            path,
-            _OperationOptions(
-                auth,
-                operation_id,
-                summary,
-                description,
-                tags,
-                deprecated,
-                by_alias,
-                exclude_unset,
-                exclude_defaults,
-                exclude_none,
-                url_name,
-                include_in_schema,
-                openapi_extra,
-                permissions=permissions,
-            ),
-        )
+        """Register a DELETE operation."""
+        return self._api_operation_from_options(["DELETE"], path, options)
 
     def patch(
-        self,
-        path: str,
-        *,
-        auth: Any = NOT_SET,
-        permissions: Any = NOT_SET,
-        operation_id: str | None = None,
-        summary: str | None = None,
-        description: str | None = None,
-        tags: list[str] | None = None,
-        deprecated: bool | None = None,
-        by_alias: bool | None = None,
-        exclude_unset: bool | None = None,
-        exclude_defaults: bool | None = None,
-        exclude_none: bool | None = None,
-        url_name: str | None = None,
-        include_in_schema: bool = True,
-        openapi_extra: dict[str, Any] | None = None,
+        self, path: str, **options: Unpack[_OperationKwargs]
     ) -> Callable[[TCallable], TCallable]:
-        """
-        `PATCH` operation. See <a href="../operations-parameters">operations
-        parameters</a> reference.
-        """
-        return self._api_operation_from_options(
-            ["PATCH"],
-            path,
-            _OperationOptions(
-                auth,
-                operation_id,
-                summary,
-                description,
-                tags,
-                deprecated,
-                by_alias,
-                exclude_unset,
-                exclude_defaults,
-                exclude_none,
-                url_name,
-                include_in_schema,
-                openapi_extra,
-                permissions=permissions,
-            ),
-        )
+        """Register a PATCH operation."""
+        return self._api_operation_from_options(["PATCH"], path, options)
 
     def put(
-        self,
-        path: str,
-        *,
-        auth: Any = NOT_SET,
-        permissions: Any = NOT_SET,
-        operation_id: str | None = None,
-        summary: str | None = None,
-        description: str | None = None,
-        tags: list[str] | None = None,
-        deprecated: bool | None = None,
-        by_alias: bool | None = None,
-        exclude_unset: bool | None = None,
-        exclude_defaults: bool | None = None,
-        exclude_none: bool | None = None,
-        url_name: str | None = None,
-        include_in_schema: bool = True,
-        openapi_extra: dict[str, Any] | None = None,
+        self, path: str, **options: Unpack[_OperationKwargs]
     ) -> Callable[[TCallable], TCallable]:
-        """
-        `PUT` operation. See <a href="../operations-parameters">operations
-        parameters</a> reference.
-        """
-        return self._api_operation_from_options(
-            ["PUT"],
-            path,
-            _OperationOptions(
-                auth,
-                operation_id,
-                summary,
-                description,
-                tags,
-                deprecated,
-                by_alias,
-                exclude_unset,
-                exclude_defaults,
-                exclude_none,
-                url_name,
-                include_in_schema,
-                openapi_extra,
-                permissions=permissions,
-            ),
-        )
+        """Register a PUT operation."""
+        return self._api_operation_from_options(["PUT"], path, options)
 
 
 class Router(_HTTPMethodDecorators):
@@ -541,49 +353,30 @@ class Router(_HTTPMethodDecorators):
             )
 
     def _api_operation_from_options(
-        self, methods: list[str], path: str, options: _OperationOptions
+        self, methods: list[str], path: str, options: _OperationKwargs
     ) -> Callable[[TCallable], TCallable]:
-        return self.api_operation(methods, path, **options.as_kwargs())
+        config = _OperationOptions(**options)
+        if self.api_operation != self._default_api_operation:
+            return self.api_operation(methods, path, **vars(config))
+        return self._operation_decorator(methods, path, config)
 
     def api_operation(
-        self,
-        methods: list[str],
-        path: str,
-        *,
-        auth: Any = NOT_SET,
-        permissions: Any = NOT_SET,
-        operation_id: str | None = None,
-        summary: str | None = None,
-        description: str | None = None,
-        tags: list[str] | None = None,
-        deprecated: bool | None = None,
-        by_alias: bool | None = None,
-        exclude_unset: bool | None = None,
-        exclude_defaults: bool | None = None,
-        exclude_none: bool | None = None,
-        url_name: str | None = None,
-        include_in_schema: bool = True,
-        openapi_extra: dict[str, Any] | None = None,
+        self, methods: list[str], path: str, **options: Unpack[_OperationKwargs]
     ) -> Callable[[TCallable], TCallable]:
-        options = _OperationOptions(
-            auth,
-            operation_id,
-            summary,
-            description,
-            tags,
-            deprecated,
-            by_alias,
-            exclude_unset,
-            exclude_defaults,
-            exclude_none,
-            url_name,
-            include_in_schema,
-            openapi_extra,
-            permissions=permissions,
-        )
+        return self._operation_decorator(methods, path, _OperationOptions(**options))
 
+    # Keep the built-in hooks available for comparison when a subclass or
+    # instrumentation replaces either public method.
+    _default_api_operation = api_operation
+
+    def _operation_decorator(
+        self, methods: list[str], path: str, options: _OperationOptions
+    ) -> Callable[[TCallable], TCallable]:
         def decorator(view_func: TCallable) -> TCallable:
-            self.add_api_operation(path, methods, view_func, **options.as_kwargs())
+            if self.add_api_operation == self._default_add_api_operation:
+                self._add_api_operation(path, methods, view_func, options)
+            else:
+                self.add_api_operation(path, methods, view_func, **vars(options))
             return view_func
 
         return decorator
@@ -593,66 +386,34 @@ class Router(_HTTPMethodDecorators):
         path: str,
         methods: list[str],
         view_func: Callable[..., Any],
-        *,
-        auth: Any = NOT_SET,
-        permissions: Any = NOT_SET,
-        operation_id: str | None = None,
-        summary: str | None = None,
-        description: str | None = None,
-        tags: list[str] | None = None,
-        deprecated: bool | None = None,
-        by_alias: bool | None = None,
-        exclude_unset: bool | None = None,
-        exclude_defaults: bool | None = None,
-        exclude_none: bool | None = None,
-        url_name: str | None = None,
-        include_in_schema: bool = True,
-        openapi_extra: dict[str, Any] | None = None,
+        **options: Unpack[_OperationKwargs],
+    ) -> None:
+        self._add_api_operation(path, methods, view_func, _OperationOptions(**options))
+
+    _default_add_api_operation = add_api_operation
+
+    def _add_api_operation(
+        self,
+        path: str,
+        methods: list[str],
+        view_func: Callable[..., Any],
+        options: _OperationOptions,
     ) -> None:
         self._check_not_frozen()
+        # Let Pydantic handle UUID conversion and validation.
         path = re.sub(r"\{uuid:(\w+)\}", r"{uuidstr:\1}", path, flags=re.IGNORECASE)
-        # django by default convert strings to UUIDs
-        # but we want to keep them as strings to let pydantic handle conversion/validation
-        # if user whants UUID object
-        # uuidstr is custom registered converter
+        path_view = self.path_operations.get(path)
+        if path_view is None:
+            path_view = self.path_operations[path] = PathView()
 
-        # No decoration here - will be done in build_routers
-
-        if path not in self.path_operations:
-            path_view = PathView()
-            self.path_operations[path] = path_view
-        else:
-            path_view = self.path_operations[path]
-
-        by_alias = self.by_alias if by_alias is None else by_alias
-        exclude_unset = self.exclude_unset if exclude_unset is None else exclude_unset
-        exclude_defaults = (
-            self.exclude_defaults if exclude_defaults is None else exclude_defaults
-        )
-        exclude_none = self.exclude_none if exclude_none is None else exclude_none
-
-        path_view.add_operation(
-            path=path,
-            methods=methods,
-            view_func=view_func,
-            auth=auth,
-            permissions=permissions,
-            operation_id=operation_id,
-            summary=summary,
-            description=description,
-            tags=tags,
-            deprecated=deprecated,
-            by_alias=by_alias,
-            exclude_unset=exclude_unset,
-            exclude_defaults=exclude_defaults,
-            exclude_none=exclude_none,
-            url_name=url_name,
-            include_in_schema=include_in_schema,
-            openapi_extra=openapi_extra,
-        )
-        # Note: API binding is now done via BoundRouter when urls are generated
-
-        return None
+        defaults = {}
+        for name in ("by_alias", "exclude_unset", "exclude_defaults", "exclude_none"):
+            value = getattr(self, name)
+            if value is not None and getattr(options, name) is None:
+                defaults[name] = value
+        if defaults:
+            options = replace(options, **defaults)
+        path_view._add_operation(path, methods, view_func, options)
 
     def urls_paths(
         self, prefix: str, api: HattoriAPI | None = None
@@ -683,31 +444,15 @@ class Router(_HTTPMethodDecorators):
         url_name_prefix: str | None = None,
     ) -> None:
         self._check_not_frozen()
-        validate_permissions(permissions)
-
-        if isinstance(router, str):
-            router = import_string(router)
-            assert isinstance(router, Router)
-
-        existing_templates = {registration.router for registration in self._routers}
-        if router in existing_templates and url_name_prefix is None:
-            raise ConfigError(
-                "Router is already mounted to this parent router. When mounting "
-                "the same router multiple times, you must provide unique "
-                "url_name_prefix for each mount."
-            )
-
-        # Store child router with its mount-time configuration.
-        # These values belong to the mount, not the shared router template.
-        self._routers.append(
-            _RouterRegistration(
-                prefix=prefix,
-                router=router,
-                auth=auth,
-                permissions=permissions,
-                tags=tags,
-                url_name_prefix=url_name_prefix,
-            )
+        _register_router(
+            self._routers,
+            "parent router",
+            prefix,
+            router,
+            auth=auth,
+            permissions=permissions,
+            tags=tags,
+            url_name_prefix=url_name_prefix,
         )
 
     def add_decorator(
