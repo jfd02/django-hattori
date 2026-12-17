@@ -1,13 +1,8 @@
 from copy import copy
 from dataclasses import dataclass
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Generic,
-    TypeVar,
-    get_args,
-)
+from typing import Annotated, Any, get_args, get_origin
 
+from pydantic import BaseModel, GetCoreSchemaHandler, create_model
 from pydantic_core import core_schema
 
 from hattori import Body
@@ -32,31 +27,19 @@ class PatchName:
     name: str
 
 
-class ModelToDict(dict):
-    _wrapped_model: Any = None
-    _wrapped_model_dump_params: dict[str, Any] = {}
-
-    @classmethod
-    def __get_pydantic_core_schema__(cls, _source: Any, _handler: Any) -> Any:
-        return core_schema.no_info_after_validator_function(
-            cls._validate,
-            cls._wrapped_model.__pydantic_core_schema__,
-        )
-
-    @classmethod
-    def _validate(cls, input_value: Any) -> Any:
-        return input_value.model_dump(**cls._wrapped_model_dump_params)
+def _submitted_fields(model: BaseModel) -> dict[str, Any]:
+    return model.model_dump(exclude_unset=True)
 
 
 def create_patch_schema(
-    schema_cls: type[Any], *, name: str | None = None
-) -> type[ModelToDict]:
+    schema_cls: type[BaseModel], *, name: str | None = None
+) -> type[dict[str, Any]]:
     """Build the all-omittable ``dict``-producing model behind ``PatchDict``.
 
     ``name`` overrides the generated model's name (and so its OpenAPI
     component name), which otherwise defaults to ``f"{schema_cls.__name__}Patch"``.
     """
-    values, annotations = {}, {}
+    fields: dict[str, Any] = {}
     for f, model_field in schema_cls.model_fields.items():
         field_info = copy(model_field)
         # A default makes the field omittable without widening its type, so an
@@ -66,25 +49,28 @@ def create_patch_schema(
         field_info.default = None
         field_info.default_factory = None
         field_info.validate_default = False
-        values[f] = field_info
-        # Use the annotation pydantic already resolved rather than the raw
-        # ``__annotations__`` value, which under ``from __future__ import
-        # annotations`` (PEP 563) is a *string*.
-        annotations[f] = model_field.annotation
-    values["__annotations__"] = annotations
+        # Pydantic has already resolved string annotations on the source model.
+        fields[f] = (model_field.annotation, field_info)
     schema_name = name if name is not None else f"{schema_cls.__name__}Patch"
-    OptionalSchema = type(schema_name, (schema_cls,), values)
+    optional = create_model(schema_name, __base__=schema_cls, **fields)
 
-    class OptionalDictSchema(ModelToDict):
-        _wrapped_model = OptionalSchema
-        _wrapped_model_dump_params = {"exclude_unset": True}
+    class OptionalDictSchema(dict[str, Any]):
+        _wrapped_model = optional
+
+        @classmethod
+        def __get_pydantic_core_schema__(
+            cls, source: Any, handler: GetCoreSchemaHandler
+        ) -> core_schema.CoreSchema:
+            return core_schema.no_info_after_validator_function(
+                _submitted_fields, handler.generate_schema(cls._wrapped_model)
+            )
 
     return OptionalDictSchema
 
 
 def _unwrap_annotated(item: Any) -> tuple[Any, str | None]:
     """Split ``Annotated[Schema, PatchName(...)]`` into the schema and the name."""
-    if not hasattr(item, "__metadata__"):
+    if get_origin(item) is not Annotated:
         return item, None
     schema_cls, *metadata = get_args(item)
     name = next(
@@ -94,18 +80,10 @@ def _unwrap_annotated(item: Any) -> tuple[Any, str | None]:
     return schema_cls, name
 
 
-class PatchDictUtil:
-    def __getitem__(self, item: Any) -> Any:
+class PatchDict[T](dict[str, Any]):
+    """Validate supplied fields of T and pass them to the view as a dict."""
+
+    def __class_getitem__(cls, item: Any) -> Any:
         schema_cls, name = _unwrap_annotated(item)
-        new_cls = create_patch_schema(schema_cls, name=name)
-        return Body[new_cls]  # type: ignore
-
-
-if TYPE_CHECKING:  # pragma: nocover
-    T = TypeVar("T")
-
-    class PatchDict(dict[Any, Any], Generic[T]):
-        pass
-
-else:
-    PatchDict = PatchDictUtil()
+        patch = create_patch_schema(schema_cls, name=name)
+        return Body[patch]  # type: ignore
