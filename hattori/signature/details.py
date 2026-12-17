@@ -1,8 +1,8 @@
 import inspect
 import warnings
-from collections import defaultdict, namedtuple
+from collections import defaultdict
 from collections.abc import Callable, Generator
-from typing import Annotated, Any, get_args, get_origin
+from typing import Annotated, Any, NamedTuple, get_args, get_origin
 
 import pydantic
 from django.http import HttpResponse
@@ -14,14 +14,17 @@ from hattori.compatibility.util import UNION_TYPES
 from hattori.errors import ConfigError
 from hattori.params.models import (
     Body,
+    BodyModel,
     File,
-    Form,
+    FileModel,
+    FormModel,
     Param,
+    ParamBinding,
+    ParamModel,
     Path,
     Query,
-    TModel,
     TModels,
-    _MultiPartBody,
+    _MultiPartBodyModel,
     is_comma_separated,
 )
 from hattori.returns import alias_value, is_alias
@@ -35,9 +38,13 @@ __all__ = [
     "detect_collection_fields",
 ]
 
-FuncParam = namedtuple(
-    "FuncParam", ["name", "alias", "source", "annotation", "is_collection"]
-)
+
+class FuncParam(NamedTuple):
+    name: str
+    alias: str
+    source: Param
+    annotation: Any
+    is_collection: bool
 
 
 def _read_name(field: FieldInfo, name: str, by_alias: bool = True) -> str:
@@ -59,9 +66,6 @@ def _reads_by_alias(model: Any) -> bool:
 
 
 class ViewSignature:
-    FLATTEN_PATH_SEP = (
-        "\x1e"  # ASCII Record Separator.  IE: not generally used in query names
-    )
     response_arg: str | None = None
 
     def __init__(self, path: str, view_func: Callable[..., Any]) -> None:
@@ -128,7 +132,7 @@ class ViewSignature:
                 sorted(
                     name
                     for name in self.path_params_names
-                    if not (path_model and name in path_model.__hattori_flatten_map__)
+                    if not (path_model and name in path_model._binding.flatten_map)
                 )
             )
             if missing:
@@ -143,95 +147,51 @@ class ViewSignature:
                 )
 
     def _create_models(self) -> TModels:
-        params_by_source_cls: dict[Any, list[FuncParam]] = defaultdict(list)
+        groups: dict[type[ParamModel], list[FuncParam]] = defaultdict(list)
         for param in self.params:
-            param_source_cls = type(param.source)
-            params_by_source_cls[param_source_cls].append(param)
+            groups[param.source._model].append(param)
 
-        is_multipart_response_with_body = Body in params_by_source_cls and (
-            File in params_by_source_cls or Form in params_by_source_cls
-        )
-        if is_multipart_response_with_body:
-            params_by_source_cls[_MultiPartBody] = params_by_source_cls.pop(Body)
+        if BodyModel in groups and (FileModel in groups or FormModel in groups):
+            groups[_MultiPartBodyModel] = groups.pop(BodyModel)
 
         result = []
-        for param_cls, args in params_by_source_cls.items():
-            cls_name: str = param_cls.__name__ + "Params"
-            attrs = {i.name: i.source for i in args}
-            attrs["__hattori_param_source__"] = param_cls._param_source()
-            attrs["__hattori_flatten_map_reverse__"] = {}
-
-            if attrs["__hattori_param_source__"] == "file":
-                pass
-
-            elif attrs["__hattori_param_source__"] in {
-                "form",
-                "query",
-                "header",
-                "cookie",
-                "path",
-            }:
-                flatten_map = self._args_flatten_map(args)
-                attrs["__hattori_flatten_map__"] = flatten_map
-                attrs["__hattori_defaulted_models__"] = [
-                    path
-                    for arg in args
-                    if is_pydantic_model(arg.annotation)
-                    for path in _defaulted_model_paths(
-                        arg.annotation, arg.source, (arg.alias,)
-                    )
-                ]
-                attrs["__hattori_flatten_map_reverse__"] = {
-                    v: (k,) for k, v in flatten_map.items()
-                }
-
-            else:
-                assert attrs["__hattori_param_source__"] == "body"
-                if is_multipart_response_with_body:
-                    attrs["__hattori_body_params__"] = {
-                        i.alias: multipart_part_kind(i.annotation) for i in args
-                    }
-                else:
-                    attrs["__read_from_single_attr__"] = (
-                        self._single_body_key(args[0]) if len(args) == 1 else None
-                    )
-
-            # adding annotations
-            attrs["__annotations__"] = {i.name: i.annotation for i in args}
-
-            # collection fields:
-            flatten_map = attrs.get("__hattori_flatten_map__", {})
-            attrs["__hattori_collection_fields__"] = detect_collection_fields(
-                args, flatten_map
+        for base, args in groups.items():
+            fields: dict[str, Any] = {
+                arg.name: (arg.annotation, arg.source) for arg in args
+            }
+            model = pydantic.create_model(
+                base.__name__.removesuffix("Model") + "Params",
+                __base__=base,
+                **fields,
             )
-
-            # csv fields (explode=False), declared on the argument itself or on
-            # a field of a schema argument:
-            attrs["__hattori_csv_fields__"] = [
-                i.alias or i.name
-                for i in args
-                if i.is_collection and is_comma_separated(i.source)
-            ] + [
-                name
-                for name, field in _flattened_fields(args, flatten_map)
-                if is_collection_type(field.annotation) and is_comma_separated(field)
-            ]
-
-            source = attrs["__hattori_param_source__"]
-            if source == "cookie":
-                # A cookie has one value, so a list in it is comma-separated
-                # whatever explode says, and is documented so.
-                attrs["__hattori_csv_fields__"] = attrs["__hattori_collection_fields__"]
-            elif source in ("header", "path"):
-                # So do a header and a path, but the simple style OpenAPI gives
-                # them already says so, and form is not one either may take.
-                attrs["__hattori_csv_fields__"] = []
-
-            base_cls = param_cls._model
-            model_cls = type(cls_name, (base_cls,), attrs)
-            # TODO: https://pydantic-docs.helpmanual.io/usage/models/#dynamic-model-creation - check if anything special in create_model method that I did not use
-            result.append(model_cls)
+            model._binding = self._param_binding(base, args)
+            result.append(model)
         return result
+
+    def _param_binding(
+        self, base: type[ParamModel], args: list[FuncParam]
+    ) -> ParamBinding:
+        binding = ParamBinding()
+        source = base.__hattori_param_source__
+        if base is _MultiPartBodyModel:
+            binding.multipart_parts = {
+                arg.alias: multipart_part_kind(arg.annotation) for arg in args
+            }
+        elif source == "body":
+            if len(args) == 1:
+                binding.body_key = self._single_body_key(args[0])
+        elif source != "file":
+            self._bind_fields(binding, args)
+
+        for name, field in _collection_fields(args, binding.flatten_map):
+            binding.collection_fields.append(name)
+            # Cookies always carry a single value. Headers and paths already
+            # use OpenAPI's simple style, so only query/form can opt into CSV.
+            if source == "cookie" or (
+                source in ("query", "form") and is_comma_separated(field)
+            ):
+                binding.csv_fields.append(name)
+        return binding
 
     @staticmethod
     def _single_body_key(arg: FuncParam) -> str:
@@ -245,40 +205,43 @@ class ViewSignature:
         alias = arg.source.validation_alias
         return alias if isinstance(alias, str) else arg.name
 
-    def _args_flatten_map(self, args: list[FuncParam]) -> dict[str, tuple[str, ...]]:
-        flatten_map = {}
-        arg_names: Any = {}
-        for arg in args:
-            if is_pydantic_model(arg.annotation):
-                for name, path in self._model_flatten_map(arg.annotation, arg.alias):
-                    if name in flatten_map:
-                        raise ConfigError(
-                            f"Duplicated name: '{name}' in params: '{arg_names[name]}' & '{arg.name}'"
-                        )
-                    flatten_map[name] = tuple(path.split(self.FLATTEN_PATH_SEP))
-                    arg_names[name] = arg.name
-            else:
-                name = arg.alias
-                if name in flatten_map:
+    @staticmethod
+    def _bind_fields(binding: ParamBinding, args: list[FuncParam]) -> None:
+        """Map each flat request name to its path in the validation model."""
+        owners: dict[str, str] = {}
+
+        def bind(
+            arg: FuncParam, annotation: Any, field: FieldInfo, path: tuple[str, ...]
+        ) -> None:
+            if is_pydantic_model(annotation):
+                # A non-nullable model defaulted to None is built from its
+                # fields' defaults instead of taking None when omitted.
+                if not field.is_required() and (
+                    _allows_none(annotation) or field.default is not None
+                ):
+                    binding.defaulted_models.append(path)
+                model = _unwrap_union_model(annotation)
+                by_alias = _reads_by_alias(model)
+                for attr, child in model.model_fields.items():
+                    name = _read_name(child, attr, by_alias)
+                    bind(arg, child.annotation, child, (*path, name))
+                return
+
+            name = path[-1]
+            if name in owners:
+                if len(path) == 1:
                     raise ConfigError(
-                        f"Duplicated name: '{name}' also in '{arg_names[name]}'"
+                        f"Duplicated name: '{name}' also in '{owners[name]}'"
                     )
-                flatten_map[name] = (name,)
-                arg_names[name] = name
+                raise ConfigError(
+                    f"Duplicated name: '{name}' in params: '{owners[name]}' & '{arg.name}'"
+                )
+            owners[name] = arg.name
+            binding.flatten_map[name] = path
+            binding.reverse_map[path] = (name,)
 
-        return flatten_map
-
-    def _model_flatten_map(self, model: TModel, prefix: str) -> Generator:
-        model = _unwrap_union_model(model)
-        field: FieldInfo
-        by_alias = _reads_by_alias(model)
-        for attr, field in model.model_fields.items():
-            field_name = _read_name(field, attr, by_alias)
-            name = f"{prefix}{self.FLATTEN_PATH_SEP}{field_name}"
-            if is_pydantic_model(field.annotation):
-                yield from self._model_flatten_map(field.annotation, name)  # type: ignore
-            else:
-                yield field_name, name
+        for arg in args:
+            bind(arg, arg.annotation, arg.source, (arg.alias,))
 
     def _get_param_type(self, name: str, arg: inspect.Parameter) -> FuncParam:
         annotation = arg.annotation
@@ -387,35 +350,6 @@ def _allows_none(annotation: Any) -> bool:
     return get_origin(annotation) in UNION_TYPES and type(None) in get_args(annotation)
 
 
-def _defaulted_model_paths(
-    annotation: Any, field: FieldInfo, path: tuple[str, ...]
-) -> Generator[tuple[str, ...]]:
-    """Where a schema that takes its default when none of its fields is sent
-    sits among flattened params.
-
-    That is one with a default it can take: any default if it may be None, and
-    one other than None if it may not, since that one is built from its
-    fields' defaults instead.
-
-    ``annotation`` is the schema a param or field of one is declared as,
-    ``field`` what it was declared with and ``path`` where its fields are
-    mapped to, the way ``_model_flatten_map`` maps them.
-    """
-    if not field.is_required() and (
-        _allows_none(annotation) or field.default is not None
-    ):
-        yield path
-    model = _unwrap_union_model(annotation)
-    by_alias = _reads_by_alias(model)
-    for attr, sub_field in model.model_fields.items():
-        if is_pydantic_model(sub_field.annotation):
-            yield from _defaulted_model_paths(
-                sub_field.annotation,
-                sub_field,
-                (*path, _read_name(sub_field, attr, by_alias)),
-            )
-
-
 def _unwrap_union_model(annotation: Any) -> Any:
     """If annotation is a Union containing a pydantic model, return that model class."""
     annotation = _unalias(annotation)
@@ -518,18 +452,19 @@ def _primitive_types(schema: dict[str, Any], defs: dict[str, Any]) -> set[str] |
 def detect_collection_fields(
     args: list[FuncParam], flatten_map: dict[str, tuple[str, ...]]
 ) -> list[str]:
-    """
-    Django QueryDict has values that are always lists, so we need to help django-hattori to understand
-    better the input parameters if it's a list or a single value
-    This method detects attributes that should be treated by hattori as lists and returns this list as a result
-    """
-    result = [i.alias or i.name for i in args if i.is_collection]
-    result.extend(
-        name
-        for name, field in _flattened_fields(args, flatten_map)
-        if is_collection_type(field.annotation)
-    )
-    return result
+    """Names whose values should be read as lists from a Django QueryDict."""
+    return [name for name, _ in _collection_fields(args, flatten_map)]
+
+
+def _collection_fields(
+    args: list[FuncParam], flatten_map: dict[str, tuple[str, ...]]
+) -> Generator[tuple[str, FieldInfo]]:
+    for arg in args:
+        if arg.is_collection:
+            yield arg.alias or arg.name, arg.source
+    for name, field in _flattened_fields(args, flatten_map):
+        if is_collection_type(field.annotation):
+            yield name, field
 
 
 def _flattened_fields(
