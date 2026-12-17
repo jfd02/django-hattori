@@ -312,9 +312,8 @@ def test_json_response_hooks_receive_dumped_data(hook):
     assert body["detail"][0]["loc"] == ["query", "value"]
 
 
-def test_default_json_skips_renderer_for_typed_success_and_framework_errors(
-    monkeypatch,
-):
+@pytest.fixture
+def typed_json_client():
     api = HattoriAPI()
 
     @api.get("/payload")
@@ -323,11 +322,38 @@ def test_default_json_skips_renderer_for_typed_success_and_framework_errors(
             raise HttpError(400, "negative")
         return value
 
+    return TestClient(api)
+
+
+@pytest.mark.parametrize(
+    "owner, method", [(HattoriAPI, "create_response"), (JSONRenderer, "render")]
+)
+@pytest.mark.parametrize(
+    "path, status",
+    [("/payload?value=1", 200), ("/payload?value=-1", 400), ("/payload", 422)],
+)
+def test_class_response_hooks_can_redact_json(
+    typed_json_client, monkeypatch, owner, method, path, status
+):
+    original = getattr(owner, method)
+
+    def redact(self, request, data, **kwargs):
+        return original(self, request, {"redacted": True}, **kwargs)
+
+    monkeypatch.setattr(owner, method, redact)
+    response = typed_json_client.get(path)
+    assert response.status_code == status
+    assert response.json() == {"redacted": True}
+
+
+def test_default_json_skips_renderer_for_typed_success_and_framework_errors(
+    typed_json_client, monkeypatch
+):
     def unexpected_second_pass(data):
         pytest.fail("typed JSON body passed through json_dumps")
 
     monkeypatch.setattr("hattori.renderers.json_dumps", unexpected_second_pass)
-    client = TestClient(api)
+    client = typed_json_client
     assert client.get("/payload?value=1").content == b"1"
     assert client.get("/payload?value=-1").json() == {"detail": "negative"}
     assert client.get("/payload").status_code == 422

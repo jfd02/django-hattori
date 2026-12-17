@@ -394,8 +394,9 @@ class HattoriAPI(_HTTPMethodDecorators):
         return (
             type(self.renderer) is JSONRenderer
             and self.renderer.serialization_mode == "json"
+            and JSONRenderer.render is _DEFAULT_JSON_RENDER
             and "render" not in vars(self.renderer)
-            and type(self).create_response is HattoriAPI.create_response
+            and type(self).create_response is _DEFAULT_CREATE_RESPONSE
             and "create_response" not in vars(self)
         )
 
@@ -567,3 +568,8 @@ class HattoriAPI(_HTTPMethodDecorators):
                 return self._exception_handlers[cls]
 
         return None
+
+
+# Keep the originals so replacing a method on the class also disables direct JSON.
+_DEFAULT_JSON_RENDER = JSONRenderer.render
+_DEFAULT_CREATE_RESPONSE = HattoriAPI.create_response
