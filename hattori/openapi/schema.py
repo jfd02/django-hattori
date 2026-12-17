@@ -18,7 +18,7 @@ from hattori.errors import (
 )
 from hattori.operation import Operation
 from hattori.params.models import TModels, _MultiPartBodyModel
-from hattori.schema import HattoriGenerateJsonSchema
+from hattori.schema import CoreSchemaField, HattoriGenerateJsonSchema
 from hattori.security.apikey import APIKeyCookie
 from hattori.security.base import auth_challenges, auth_declaration, auth_layers
 from hattori.utils import normalize_path
@@ -41,13 +41,6 @@ BODY_CONTENT_TYPES: dict[str, str] = {
 # Methods Django's CSRF check lets through without a token.
 CSRF_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
 
-type _SchemaField = (
-    core_schema.ModelField
-    | core_schema.DataclassField
-    | core_schema.TypedDictField
-    | core_schema.ComputedField
-)
-
 
 class ResponseJsonSchema(HattoriGenerateJsonSchema):
     """Apply an operation's omission rules to its response models only."""
@@ -69,7 +62,7 @@ class ResponseJsonSchema(HattoriGenerateJsonSchema):
         return super().definitions_schema(schema)
 
     def _named_required_fields_schema(
-        self, named_required_fields: Sequence[tuple[str, bool, _SchemaField]]
+        self, named_required_fields: Sequence[tuple[str, bool, CoreSchemaField]]
     ) -> dict[str, Any]:
         fields = []
         for name, required, field in named_required_fields:
@@ -133,8 +126,7 @@ class ResponseJsonSchema(HattoriGenerateJsonSchema):
 
 
 def get_schema(api: HattoriAPI, path_prefix: str = "") -> OpenAPISchema:
-    openapi = OpenAPISchema(api, path_prefix)
-    return openapi
+    return OpenAPISchema(api, path_prefix)
 
 
 def get_operation_id(

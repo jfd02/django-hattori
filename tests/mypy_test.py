@@ -15,6 +15,7 @@ from hattori import (
     P,
     Schema,
 )
+from hattori.params import functions as param_functions
 from hattori.security import HttpBearer
 from hattori.testing import TestAsyncClient, TestClient
 from hattori.testing.client import HattoriTestResponse
@@ -111,3 +112,10 @@ async def async_client_responses(client: TestAsyncClient) -> None:
     assert_type(await client.get("/", data=QueryDict("a=1&a=2")), HattoriTestResponse)
     assert_type(await client.get("/", data="raw"), HattoriTestResponse)
     assert_type(await client.get("/", data=b"raw"), HattoriTestResponse)
+
+
+def param_factory_keywords() -> None:
+    param_functions.Query(default_factory=list, explode=False)
+    P(validation_alias="count")
+    param_functions.Query(explode="no")  # type: ignore[arg-type]
+    P(min_length="short")  # type: ignore[arg-type]

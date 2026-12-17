@@ -16,7 +16,7 @@ from hattori import (
     HattoriAPI,
     NotFound,
     Schema,
-    errors,
+    http_errors,
 )
 from hattori.errors import ConfigError
 from hattori.http_errors import get_default_error_body, set_default_error_body
@@ -301,7 +301,7 @@ def test_everyone_asking_at_the_same_time_is_handed_the_same_body(monkeypatch):
         error_code = "early"
         message = "early"
 
-    narrow = errors.narrowed_error_body
+    narrow = http_errors.narrowed_error_body
     building, finish = threading.Event(), threading.Event()
 
     def held_while_others_ask(error, error_code):
@@ -309,7 +309,7 @@ def test_everyone_asking_at_the_same_time_is_handed_the_same_body(monkeypatch):
         assert finish.wait(5)
         return narrow(error, error_code)
 
-    monkeypatch.setattr(errors, "narrowed_error_body", held_while_others_ask)
+    monkeypatch.setattr(http_errors, "narrowed_error_body", held_while_others_ask)
     seen = []
     threads = [
         threading.Thread(target=lambda: seen.append(Early.body_schema()))

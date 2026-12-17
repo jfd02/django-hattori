@@ -14,6 +14,7 @@ That coupling is the user's to own, not the framework's.
 
 from enum import Enum
 from typing import (
+    TYPE_CHECKING,
     Any,
     Literal,
     dataclass_transform,
@@ -24,14 +25,27 @@ from typing import (
 
 import pydantic
 from pydantic import BaseModel, ConfigDict, Field
-from pydantic._internal._core_utils import CoreSchemaField, CoreSchemaOrField
-from pydantic._internal._model_construction import ModelMetaclass
 from pydantic.json_schema import (
     CoreRef,
     DefsRef,
     GenerateJsonSchema,
     JsonSchemaValue,
 )
+from pydantic_core import core_schema
+
+if TYPE_CHECKING:
+    from pydantic._internal._model_construction import ModelMetaclass
+else:
+    ModelMetaclass = type(BaseModel)
+
+
+type CoreSchemaField = (
+    core_schema.ModelField
+    | core_schema.DataclassField
+    | core_schema.TypedDictField
+    | core_schema.ComputedField
+)
+
 
 pydantic_version = list(map(int, pydantic.VERSION.split(".")[:2]))
 
@@ -73,7 +87,9 @@ def _declared_title(schema: Any) -> str | None:
 
 
 class HattoriGenerateJsonSchema(GenerateJsonSchema):
-    def generate_inner(self, schema: CoreSchemaOrField) -> JsonSchemaValue:
+    def generate_inner(
+        self, schema: core_schema.CoreSchema | CoreSchemaField
+    ) -> JsonSchemaValue:
         # A schema that declares a title is defined under it, so its component
         # is named what its `title` says rather than after the Python class.
         if "ref" in schema and (title := _declared_title(schema)):

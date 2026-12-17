@@ -289,7 +289,7 @@ def is_comma_separated(field: FieldInfo) -> bool:
 class Param(FieldInfo):  # type: ignore[misc]
     def __init__(
         self,
-        default: Any,
+        default: Any = ...,
         *,
         alias: str | None = None,
         title: str | None = None,
@@ -300,14 +300,12 @@ class Param(FieldInfo):  # type: ignore[misc]
         le: float | None = None,
         min_length: int | None = None,
         max_length: int | None = None,
-        example: Any | None = None,
+        pattern: str | re.Pattern[str] | None = None,
+        example: Any = None,
         examples: dict[str, Any] | None = None,
         deprecated: bool | None = None,
         include_in_schema: bool | None = True,
-        pattern: str | re.Pattern[str] | None = None,
         explode: bool = True,
-        # param_name: str = None,
-        # param_type: Any = None,
         **extra: Any,
     ):
         # What it was declared with, to declare it again by ``with_default``.
@@ -331,8 +329,6 @@ class Param(FieldInfo):  # type: ignore[misc]
         )
         self.deprecated = deprecated
         self.explode = explode
-        # self.param_name: str = None
-        # self.param_type: Any = None
         self.model_field: FieldInfo | None = None
         json_schema_extra = {}
         if example is not None:

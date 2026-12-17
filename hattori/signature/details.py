@@ -550,8 +550,4 @@ def _flattened_fields(
                 if _read_name(field, name, by_alias) == attr
             )
 
-            annotation_or_field = getattr(
-                annotation_or_field, "outer_type_", annotation_or_field
-            )
-
         yield path[-1], annotation_or_field

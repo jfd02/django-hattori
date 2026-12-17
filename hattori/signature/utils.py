@@ -1,11 +1,10 @@
 import inspect
 import re
 from collections.abc import Callable
-from typing import Any, ForwardRef
+from typing import Any, ForwardRef, evaluate_forward_ref
 
 from django.urls import register_converter
 from django.urls.converters import UUIDConverter
-from pydantic._internal._typing_extra import eval_type_lenient as evaluate_forwardref
 
 __all__ = [
     "get_typed_signature",
@@ -40,12 +39,12 @@ def get_typed_annotation(param: inspect.Parameter, globalns: dict[str, Any]) -> 
 
 
 def make_forwardref(annotation: str, globalns: dict[str, Any]) -> Any:
-    # NOTE: in future versions of pydantic, the import may be changed to:
-    # from pydantic._internal._typing_extra import try_eval_type
-    # usage:
-    # result, _ = try_eval_type(forward_ref, globalns, globalns)
-    forward_ref = ForwardRef(annotation)
-    return evaluate_forwardref(forward_ref, globalns, globalns)
+    ref = ForwardRef(annotation)
+    try:
+        value = evaluate_forward_ref(ref, globals=globalns, locals=globalns)
+        return type(None) if value is None else value
+    except NameError:
+        return ref
 
 
 def get_path_param_names(path: str) -> set[str]:
