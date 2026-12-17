@@ -1,6 +1,5 @@
 from datetime import timedelta
 from decimal import Decimal
-from functools import partial
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
 from typing import Any, ClassVar, Generic, TypeVar, get_args, get_origin
 
@@ -10,8 +9,6 @@ from django.utils.duration import duration_iso_string
 from django.utils.functional import Promise
 from pydantic import AnyUrl, BaseModel
 from pydantic_core import Url
-
-from hattori.schema import pydantic_version
 
 __all__ = [
     "APIReturn",
@@ -143,13 +140,9 @@ def dump_model(model: BaseModel, mode: str, **options: Any) -> Any:
 
     In JSON mode what pydantic cannot encode goes to :func:`json_default`.
     """
-    dump = model.model_dump
     if mode == "json":
-        if pydantic_version < [2, 11]:
-            # Older model_dump versions do not expose fallback.
-            dump = partial(model.__pydantic_serializer__.to_python, model)
         options["fallback"] = json_default
-    return dump(mode=mode, **options)
+    return model.model_dump(mode=mode, **options)
 
 
 def json_dumps(data: Any) -> bytes:

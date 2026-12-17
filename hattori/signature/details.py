@@ -25,6 +25,7 @@ from hattori.params.models import (
     Query,
     TModels,
     _MultiPartBodyModel,
+    body_validator,
     is_comma_separated,
 )
 from hattori.returns import alias_value, is_alias
@@ -165,6 +166,8 @@ class ViewSignature:
                 **fields,
             )
             model._binding = self._param_binding(base, args)
+            if issubclass(base, BodyModel):
+                model._binding.body_validator = body_validator(model)
             result.append(model)
         return result
 

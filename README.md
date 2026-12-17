@@ -534,6 +534,19 @@ def get_security_schema(self):
     return scheme
 ```
 
+## Decimals in JSON
+
+Send a `Decimal` field as a quoted string, including for whole amounts.
+For example, send `{"price": "19.90", "count": 2}` when `price` is a
+`Decimal` and `count` is an `int`. A JSON number such as `19.90` can lose
+precision before validation. Hattori returns HTTP 422 for numeric inputs
+to decimal fields, including in nested objects and lists.
+
+JSON responses also encode decimals as strings. OpenAPI describes both
+directions as strings and includes the decimal digit constraints. This
+change requires Pydantic 2.14 or later. Existing clients that send JSON
+numbers to decimal fields must switch to strings before upgrading.
+
 ## Request bodies and CSRF
 
 A body is read as JSON only when the request says it is JSON: its

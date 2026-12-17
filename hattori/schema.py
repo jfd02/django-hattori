@@ -23,7 +23,6 @@ from typing import (
     no_type_check,
 )
 
-import pydantic
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic.json_schema import (
     DEFAULT_REF_TEMPLATE,
@@ -48,8 +47,6 @@ type CoreSchemaField = (
     | core_schema.ComputedField
 )
 
-
-pydantic_version = list(map(int, pydantic.VERSION.split(".")[:2]))
 
 __all__ = ["BaseModel", "Field", "Schema"]
 
@@ -135,13 +132,12 @@ class _SchemaNames(GenerateJsonSchema):
 class HattoriGenerateJsonSchema(_SchemaNames):
     use_titles = True
 
-    def get_decimal_pattern(self, schema: Any) -> str | None:
-        # Pydantic 2.14 stopped documenting which strings a decimal accepts.
-        # Keep the pattern, which reflects `max_digits` and `decimal_places`,
-        # so the spec still states the limits the API validates. Earlier
-        # Pydantic versions add the pattern themselves and never call this.
-        pattern: str = self.build_decimal_pattern(schema)
-        return pattern
+    def decimal_schema(self, schema: core_schema.DecimalSchema) -> JsonSchemaValue:
+        # Both directions use strings. Pydantic supplies a different pattern
+        # for accepted input and for the canonical output of Decimal.
+        return self.str_schema(
+            core_schema.str_schema(pattern=self.build_decimal_pattern(schema))
+        )
 
     def _get_alias_name(self, field: CoreSchemaField, name: str) -> str:
         # A model that does not validate by alias (`validate_by_alias=False`)

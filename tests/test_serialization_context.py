@@ -106,15 +106,7 @@ def test_model_dump_override_on_a_request_schema_is_allowed():
 
 @pytest.mark.parametrize("as_model", [False, True])
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("legacy_pydantic", [False, True])
-def test_lazy_translations_in_json_responses(
-    as_model, stream, legacy_pydantic, monkeypatch
-):
-    if legacy_pydantic:
-        monkeypatch.setattr(
-            "hattori.operation.pydantic_version", [2, 10], raising=False
-        )
-
+def test_lazy_translations_in_json_responses(as_model, stream):
     class Payload(Schema):
         message: Any
 

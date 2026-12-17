@@ -1,6 +1,7 @@
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -14,6 +15,7 @@ from django.conf import settings
 from django.http import HttpRequest
 from pydantic import BaseModel
 from pydantic.fields import FieldInfo
+from pydantic_core import PydanticCustomError, SchemaValidator, core_schema
 
 from hattori.errors import HttpError
 from hattori.responses import json_loads
@@ -46,6 +48,7 @@ class ParamBinding:
     collection_fields: list[str] = field(default_factory=list)
     csv_fields: list[str] = field(default_factory=list)
     body_key: str | None = None
+    body_validator: SchemaValidator | None = None
     multipart_parts: dict[str, str] = field(default_factory=dict)
 
     def public_error_loc(self, loc: tuple[Any, ...]) -> tuple[Any, ...]:
@@ -75,7 +78,10 @@ class ParamModel(BaseModel, ABC):
     ) -> TModel:
         data = cls.get_request_data(request, api, path_params)
         data = cls._map_data_paths(data)
-        return cls.model_validate(data, context={"request": request})
+        context = {"request": request}
+        if (validator := cls._binding.body_validator) is not None:
+            return cast(TModel, validator.validate_python(data, context=context))
+        return cls.model_validate(data, context=context)
 
     @classmethod
     def _map_data_paths(cls, data: dict[str, Any]) -> dict[str, Any]:
@@ -200,6 +206,68 @@ def is_json_media_type(content_type: str) -> bool:
     return content_type == "application/json" or (
         content_type.startswith("application/") and content_type.endswith("+json")
     )
+
+
+def _decimal_input(value: Any) -> Any:
+    # A Decimal may come from a validated default or a Python validator.
+    # The JSON decoder itself can only supply a string here without rounding.
+    if not isinstance(value, (str, Decimal)):
+        raise PydanticCustomError(
+            "decimal_string",
+            "Send decimal values as JSON strings to preserve precision",
+        )
+    return value
+
+
+def _decimal_strings(node: Any) -> Any:
+    """Copy only the paths to decimals in a request's Pydantic schema.
+
+    A nested model can also serve as a response or be used directly in Python.
+    Its own validator and schema must stay untouched.
+    """
+    if isinstance(node, dict):
+        kind = node.get("type")
+        if kind == "decimal":
+            decimal = node.copy()
+            ref = decimal.pop("ref", None)
+            # The input type is checked first, even on strict models.
+            decimal["strict"] = False
+            return core_schema.no_info_before_validator_function(
+                _decimal_input, decimal, ref=ref
+            )
+        result = node
+        for key, child in node.items():
+            # Model field maps may themselves have fields named "default" or "type".
+            if isinstance(kind, str) and key in (
+                "default",
+                "metadata",
+                "config",
+                "serialization",
+                "expected",
+                "function",
+            ):
+                continue
+            updated = _decimal_strings(child)
+            if updated is not child:
+                if result is node:
+                    result = node.copy()
+                result[key] = updated
+        return result
+    if isinstance(node, list | tuple):
+        items = [_decimal_strings(child) for child in node]
+        if any(a is not b for a, b in zip(items, node, strict=True)):
+            return tuple(items) if isinstance(node, tuple) else items
+    return node
+
+
+def body_validator(model: type[ParamModel]) -> SchemaValidator | None:
+    """Compile the string requirement once, only for bodies declaring decimals."""
+    schema = model.__pydantic_core_schema__
+    updated = _decimal_strings(schema)
+    if updated is schema:
+        return None
+    # Reusing a nested model's existing validator would skip its string checks.
+    return SchemaValidator(updated, _use_prebuilt=False)
 
 
 class BodyModel(ParamModel):
