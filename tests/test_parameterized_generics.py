@@ -8,7 +8,7 @@ from enum import Enum
 from typing import Generic, Literal, TypeVar
 
 import pytest
-from pydantic import ValidationError
+from pydantic import ValidationError, model_validator
 
 from hattori import APIReturn, HattoriAPI, Schema
 from hattori.testing import TestClient
@@ -200,20 +200,43 @@ class SelfRefNode(Schema, Generic[_N]):
     parent: "SelfRefNode[_N] | None" = None  # noqa: UP037 — self-reference needs the forward ref
 
 
+def test_recursive_schema_keeps_its_name_after_rebuild():
+    model = SelfRefNode[Literal["branch"]]
+    model.model_rebuild(force=True)
+    schema = model.model_json_schema(ref_template="#/models/{model}")
+    assert schema["$ref"] == "#/models/SelfRefNode_branch"
+    parent = schema["$defs"]["SelfRefNode_branch"]["properties"]["parent"]
+    assert parent["anyOf"][0]["$ref"] == schema["$ref"]
+    node = model.model_validate({"kind": "branch", "parent": {"kind": "branch"}})
+    assert node.parent.kind == "branch"
+
+
+def test_literal_name_with_a_model_validator():
+    class Checked[T](Schema):
+        status: T
+
+        @model_validator(mode="after")
+        def check(self):
+            return self
+
+    class Result(Schema):
+        item: Checked[Literal["ready"]]
+
+    for schema in (Result.model_json_schema(), Result.json_schema()):
+        assert set(schema["$defs"]) == {"Checked_ready"}
+        assert schema["properties"]["item"]["$ref"] == "#/$defs/Checked_ready"
+
+
 class TestSelfReferentialRefRenamed:
-    """A self-referential generic, parameterized by a Literal, must rename both
-    its own ref *and* the schema_ref back-pointer that the self-reference emits.
-    If only the definition were renamed, the recursive `$ref` would dangle."""
+    """Recursive references must point at the same named definition."""
 
     def test_self_reference_points_at_renamed_def(self):
         schema = SelfRefNode[Literal["leaf"]].model_json_schema()
 
-        # The definition is renamed from the ugly default to the clean name.
         assert "SelfRefNode_leaf" in schema["$defs"]
         node_def = schema["$defs"]["SelfRefNode_leaf"]
         assert node_def["properties"]["kind"]["const"] == "leaf"
 
-        # The recursive back-reference is rewritten to match the renamed def.
         parent_ref = node_def["properties"]["parent"]["anyOf"][0]["$ref"]
         assert parent_ref == "#/$defs/SelfRefNode_leaf"
 

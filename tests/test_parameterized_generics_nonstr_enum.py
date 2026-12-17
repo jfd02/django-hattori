@@ -1,6 +1,6 @@
 """Parameterizing a generic Schema with a non-string enum value must not crash.
 
-``Schema.__class_getitem__`` builds a clean schema name from the Literal/enum
+``Schema.model_parametrized_name`` builds a clean schema name from the Literal/enum
 args. Enum members whose ``.value`` is not a string (e.g. an ``IntEnum`` status
 code) must be stringified for the name, not concatenated raw.
 """
