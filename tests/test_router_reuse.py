@@ -342,7 +342,6 @@ class TestOperationClone:
         assert cloned.path == original.path
         assert cloned.methods == original.methods
         assert cloned.methods is not original.methods  # Should be a copy
-        assert cloned.view_func is cloned.endpoint  # Older schema extensions
         assert cloned.endpoint is original.endpoint  # Same callable reference
         assert cloned.operation_id == original.operation_id
         assert cloned.summary == original.summary

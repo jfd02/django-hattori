@@ -1,0 +1,247 @@
+import json
+from concurrent.futures import ThreadPoolExecutor
+from functools import wraps
+from io import StringIO
+
+import pytest
+from django.core.management import call_command
+from django.test import Client
+from django.urls import path
+
+from hattori import HattoriAPI, Router, Schema
+from hattori.errors import ConfigError
+from hattori.openapi import get_schema
+from hattori.openapi.schema import OpenAPISchema
+from hattori.security import APIKeyHeader
+from hattori.testing import TestClient
+
+
+class AppKey(APIKeyHeader):
+    param_name = "X-App-Key"
+
+    def authenticate(self, request, key):
+        return key or None
+
+
+class AppInput(Schema):
+    name: str
+
+
+class AppResult(Schema):
+    accepted: bool
+
+
+class Webhook(Schema):
+    event: str
+
+
+@pytest.fixture
+def api():
+    api = HattoriAPI()
+
+    @api.get("/profile")
+    def profile(request) -> str:
+        return "profile"
+
+    @api.post("/profile", auth=AppKey(), include_in_schema="internal")
+    def update_profile(request, data: AppInput) -> AppResult:
+        return {"accepted": bool(data.name)}
+
+    @api.post("/webhook", include_in_schema=False)
+    def webhook(request, data: Webhook) -> str:
+        return data.event
+
+    return api
+
+
+def assert_visibility(schema, internal, prefix=""):
+    assert set(schema["paths"]) == {f"{prefix}/profile"}
+    methods = schema["paths"][f"{prefix}/profile"]
+    assert set(methods) == ({"get", "post"} if internal else {"get"})
+    components = schema["components"]
+    for name in ("AppInput", "AppResult"):
+        assert (name in components.get("schemas", {})) is internal
+    assert ("AppKey" in components.get("securitySchemes", {})) is internal
+    assert "Webhook" not in components.get("schemas", {})
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_public_and_internal_documents_are_independent(api, first):
+    documents = {}
+    for internal in (first, not first, first, not first):
+        schema = api.get_openapi_schema(path_prefix="", include_internal=internal)
+        assert_visibility(schema, internal)
+        assert documents.setdefault(internal, schema) is schema
+        mounted = api.get_openapi_schema(path_prefix="/v2/", include_internal=internal)
+        assert_visibility(mounted, internal, "/v2")
+        assert_visibility(get_schema(api, include_internal=internal), internal)
+
+
+@pytest.mark.parametrize("internal", [False, True])
+def test_schema_extensions_only_receive_selected_operations(api, internal):
+    calls = []
+
+    class CustomSchema(OpenAPISchema):
+        def methods(self, operations, bound_router):
+            calls.append([method for op in operations for method in op.methods])
+            return super().methods(operations, bound_router)
+
+    document = CustomSchema(api, "", include_internal=internal)
+    assert_visibility(document, internal)
+    assert calls == ([["GET", "POST"]] if internal else [["GET"]])
+
+
+def test_concurrent_exports_keep_separate_caches(api):
+    def export(internal):
+        return api.get_openapi_schema(path_prefix="", include_internal=internal)
+
+    with ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(export, [True, False] * 4))
+    for i, document in enumerate(results):
+        assert_visibility(document, i % 2 == 0)
+        assert document is results[i % 2]
+
+
+def test_http_schema_cannot_opt_into_internal_operations(api, settings):
+    settings.ROOT_URLCONF = (path("api/", api.urls),)
+    settings.ALLOWED_HOSTS = ["testserver"]
+    assert_visibility(api.get_openapi_schema(include_internal=True), True, "/api")
+    client = Client()
+    response = client.get("/api/openapi.json?include_internal=true")
+    assert_visibility(response.json(), False, "/api")
+    assert client.post("/api/profile").status_code == 401
+    response = client.post(
+        "/api/profile",
+        {"name": "Ada"},
+        content_type="application/json",
+        headers={"X-App-Key": "ok"},
+    )
+    assert response.json() == {"accepted": True}
+    assert (
+        client.post(
+            "/api/webhook", {"event": "ready"}, content_type="application/json"
+        ).json()
+        == "ready"
+    )
+
+
+@pytest.mark.parametrize("internal", [False, True])
+def test_management_command_exports_internal_only_on_request(api, internal, settings):
+    settings.ROOT_URLCONF = (path("api/", api.urls),)
+    out = StringIO()
+    flags = ["--include-internal"] if internal else []
+    call_command("export_openapi_schema", *flags, stdout=out)
+    assert_visibility(json.loads(out.getvalue()), internal, "/api")
+
+
+def test_reused_router_respects_the_most_restrictive_visibility_on_each_mount():
+    api = HattoriAPI()
+    parent = Router()
+    child = Router()
+
+    @child.get("/ping", include_in_schema=True)
+    def ping(request) -> str:
+        return "ok"
+
+    @child.get("/callback", include_in_schema=False)
+    def callback(request) -> str:
+        return "received"
+
+    parent.add_router("/child", child)
+    api.add_router("/public", parent)
+    api.add_router("/app", parent, include_in_schema="internal", url_name_prefix="app")
+    api.add_router("/hidden", parent, include_in_schema=False, url_name_prefix="hidden")
+    public = api.get_openapi_schema(path_prefix="")
+    internal = api.get_openapi_schema(path_prefix="", include_internal=True)
+    assert set(public["paths"]) == {"/public/child/ping"}
+    assert set(internal["paths"]) == {
+        "/public/child/ping",
+        "/app/child/ping",
+    }
+    assert child.path_operations["/ping"].operations[0].include_in_schema is True
+    assert TestClient(api).get("/hidden/child/callback").json() == "received"
+
+
+def test_nested_mount_can_narrow_visibility_for_a_shared_child():
+    api = HattoriAPI()
+    parent = Router()
+    child = Router()
+
+    @child.get("/ping")
+    def ping(request) -> str:
+        return "ok"
+
+    parent.add_router("/one", child)
+    parent.add_router(
+        "/two", child, include_in_schema="internal", url_name_prefix="two"
+    )
+    api.add_router("/parent", parent)
+    assert set(api.get_openapi_schema(path_prefix="")["paths"]) == {"/parent/one/ping"}
+    full = api.get_openapi_schema(path_prefix="", include_internal=True)
+    assert set(full["paths"]) == {"/parent/one/ping", "/parent/two/ping"}
+    assert TestClient(api).get("/parent/two/ping").json() == "ok"
+
+
+def test_internal_router_visibility_is_independent_of_endpoint_names():
+    api = HattoriAPI()
+    router = Router(include_in_schema="internal")
+
+    def rename(endpoint):
+        @wraps(endpoint)
+        def wrapped(*args, **kwargs):
+            return endpoint(*args, **kwargs)
+
+        wrapped.__name__ = "renamed"
+        return wrapped
+
+    router.add_decorator(rename)
+
+    @router.get("/orders", include_in_schema=True)
+    def orders(request) -> list[int]:
+        return [1]
+
+    api.add_router("/app", router)
+    assert not api.get_openapi_schema(path_prefix="")["paths"]
+    assert (
+        "/app/orders"
+        in api.get_openapi_schema(path_prefix="", include_internal=True)["paths"]
+    )
+    assert TestClient(api).get("/app/orders").json() == [1]
+
+
+def test_internal_operation_ids_must_be_unique_in_full_export():
+    api = HattoriAPI()
+
+    @api.get("/one", operation_id="shared")
+    def first(request) -> str:
+        return "one"
+
+    @api.get("/two", operation_id="shared", include_in_schema="internal")
+    def second(request) -> str:
+        return "two"
+
+    with pytest.raises(ConfigError, match='Duplicate operation_id "shared"'):
+        _ = api.urls
+
+
+@pytest.mark.parametrize("invalid", ["internl", "false", None, 1])
+def test_bad_visibility_is_rejected(invalid):
+    api = HattoriAPI()
+    with pytest.raises(ConfigError, match="include_in_schema"):
+        Router(include_in_schema=invalid)
+    with pytest.raises(ConfigError, match="include_in_schema"):
+        api.add_router("", Router(), include_in_schema=invalid)
+    with pytest.raises(ConfigError, match="include_in_schema"):
+
+        @api.get("/", include_in_schema=invalid)
+        def data(request) -> int:
+            return 1
+
+
+@pytest.mark.parametrize("invalid", ["false", 1, None])
+def test_export_requires_a_boolean_even_when_cached(api, invalid):
+    api.get_openapi_schema(path_prefix="", include_internal=True)
+    with pytest.raises(ConfigError, match="include_internal"):
+        api.get_openapi_schema(path_prefix="", include_internal=invalid)
+    with pytest.raises(ConfigError, match="include_internal"):
+        get_schema(api, include_internal=invalid)

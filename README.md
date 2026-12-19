@@ -361,7 +361,38 @@ api = HattoriAPI(auth=BearerAuth(), docs_auth=None)         # everyone
 
 If you used `docs_decorator=`, migrate its access checks to `docs_auth=` before upgrading. Hattori no longer accepts the decorator argument.
 
-**Upgrading from the built-in UI** — Hattori no longer registers `/docs` or needs a Django template engine. Remove imports of `Swagger` and `Redoc`, the `docs=` argument, and any custom `docs_url` path. Existing `docs_url=None` settings are harmless. To keep an interactive UI, point a separate viewer at the schema endpoint.
+**Upgrading from the built-in UI** — Hattori no longer registers `/docs` or needs a Django template engine. Remove imports of `Swagger` and `Redoc` and the `docs=` and `docs_url=` arguments, including `docs_url=None`. To keep an interactive UI, point a separate viewer at the schema endpoint.
+
+### Public and internal schemas
+
+Use `include_in_schema` on an operation, a `Router`, or an `add_router()` call to choose which documents describe an endpoint.
+
+| `include_in_schema` | HTTP schema and default export | Export with `include_internal=True` |
+| --- | --- | --- |
+| `True` (default) | Included | Included |
+| `"internal"` | Omitted | Included |
+| `False` | Omitted | Omitted |
+
+```python
+@router.get("/profile")
+def profile(request) -> Profile:
+    return current_profile(request)
+
+@router.delete("/profile", include_in_schema="internal")
+def delete_profile(request) -> None:
+    delete_current_profile(request)
+
+api.add_router("", router)
+api.add_router("/sync", sync_router, include_in_schema="internal")
+
+app_schema = api.get_openapi_schema(include_internal=True)
+```
+
+The most restrictive setting wins across an operation, its routers and their mounts. Use `Router(include_in_schema="internal")` to keep a whole group internal wherever it is mounted. Use a mount setting to restrict only that copy of a reused router. Hattori skips omitted operations before collecting request models, response models and authentication schemes.
+
+The HTTP endpoint always serves the default schema. Query parameters cannot select the internal export. For client generation, use the Python call above or run `python manage.py export_openapi_schema --include-internal`.
+
+**Visibility only affects documentation.** All routes remain callable and still need their own authentication and permissions. If you previously filtered by `operation.view_func.__name__`, move the visibility setting onto the operation or router and remove the name filter.
 
 ## More than one API
 

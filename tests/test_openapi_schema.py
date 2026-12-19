@@ -994,14 +994,8 @@ def test_new_union_payload_type(schema):
 
 def test_get_openapi_urls():
     assert get_openapi_urls(HattoriAPI(openapi_url=None)) == []
-    for api in (HattoriAPI(), HattoriAPI(docs_url=None)):
-        (pattern,) = get_openapi_urls(api)
-        assert pattern.name == "openapi-json"
-
-
-def test_interactive_docs_url_is_rejected():
-    with pytest.raises(ConfigError, match="Remove docs_url"):
-        HattoriAPI(docs_url="/custom")
+    (pattern,) = get_openapi_urls(HattoriAPI())
+    assert pattern.name == "openapi-json"
 
 
 def test_unique_operation_ids():

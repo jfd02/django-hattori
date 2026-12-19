@@ -19,6 +19,7 @@ from typing import (
     TYPE_CHECKING,
     Annotated,
     Any,
+    Literal,
     TypeAliasType,
     TypedDict,
     Unpack,
@@ -885,6 +886,19 @@ class Guard:
         return model
 
 
+type SchemaVisibility = bool | Literal["internal"]
+
+
+def _schema_visibility(*settings: SchemaVisibility) -> SchemaVisibility:
+    """A child can narrow its parent's schema visibility, never widen it."""
+    for value in settings:
+        if not isinstance(value, bool) and value != "internal":
+            raise ConfigError('include_in_schema must be True, False or "internal".')
+    if False in settings:
+        return False
+    return "internal" if "internal" in settings else True
+
+
 class _OperationKwargs(TypedDict, total=False):
     auth: Any
     permissions: Any
@@ -898,7 +912,7 @@ class _OperationKwargs(TypedDict, total=False):
     exclude_defaults: bool | None
     exclude_none: bool | None
     url_name: str | None
-    include_in_schema: bool
+    include_in_schema: SchemaVisibility
     openapi_extra: dict[str, Any] | None
 
 
@@ -916,7 +930,7 @@ class _OperationOptions:
     exclude_defaults: bool | None = None
     exclude_none: bool | None = None
     url_name: str | None = None
-    include_in_schema: bool = True
+    include_in_schema: SchemaVisibility = True
     openapi_extra: dict[str, Any] | None = None
 
 
@@ -976,7 +990,7 @@ class Operation(Guard):
         self.description = options.description or self.signature.docstring
         self.tags = options.tags
         self.deprecated = options.deprecated
-        self.include_in_schema = options.include_in_schema
+        self.include_in_schema = _schema_visibility(options.include_in_schema)
         self.openapi_extra = options.openapi_extra
 
         if hasattr(endpoint, "_hattori_contribute_to_operation"):
@@ -986,11 +1000,6 @@ class Operation(Guard):
             )
             for callback in callbacks:
                 callback(self)
-
-    @property
-    def view_func(self) -> Callable[..., Any]:
-        """Compatibility for schema extensions that read the endpoint callable."""
-        return self.endpoint
 
     def _label(self) -> str:
         return f"Operation {self.endpoint.__name__}"

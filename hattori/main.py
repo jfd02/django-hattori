@@ -29,7 +29,12 @@ from hattori.openapi.urls import (
     get_root_url,
     shared_namespace_error,
 )
-from hattori.operation import _check_response, _is_html, _OperationKwargs
+from hattori.operation import (
+    SchemaVisibility,
+    _check_response,
+    _is_html,
+    _OperationKwargs,
+)
 from hattori.renderers import BaseRenderer, JSONRenderer
 from hattori.router import (
     BoundRouter,
@@ -68,7 +73,6 @@ class HattoriAPI(_HTTPMethodDecorators):
         version: str = "1.0.0",
         description: str = "",
         openapi_url: str | None = "/openapi.json",
-        docs_url: None = None,
         docs_auth: collections.abc.Sequence[Callable[..., Any]]
         | Callable[..., Any]
         | NOT_SET_TYPE
@@ -96,7 +100,6 @@ class HattoriAPI(_HTTPMethodDecorators):
                 APIs mounted in the same URLconf each need their own.
             openapi_url: The relative URL for the OpenAPI schema, or None to disable it.
             openapi_extra: Additional attributes for the OpenAPI schema.
-            docs_url: Only None is accepted for compatibility with older configurations.
             docs_auth: By default the schema inherits API-wide authentication and
                 permissions. Set this to replace both checks or to None for public access.
             servers: List of target hosts used in openAPI spec.
@@ -107,11 +110,6 @@ class HattoriAPI(_HTTPMethodDecorators):
         self.version = version
         self.description = description
         self.openapi_url = openapi_url
-        if docs_url is not None:
-            raise ConfigError(
-                "Hattori no longer serves interactive documentation. Remove docs_url "
-                "and use openapi_url to configure the JSON schema endpoint."
-            )
         self.servers = servers or []
         self.urls_namespace = urls_namespace or f"api-{self.version}"
         self.renderer = renderer or JSONRenderer()
@@ -152,7 +150,7 @@ class HattoriAPI(_HTTPMethodDecorators):
 
         self._router_registrations: list[_RouterRegistration] = []
         self._bound_routers_cache: list[BoundRouter] | None = None
-        self._openapi_schema: OpenAPISchema | None = None
+        self._openapi_schemas: dict[bool, OpenAPISchema] = {}
         self._openapi_schema_lock = threading.Lock()
 
         self.default_router = default_router or Router()
@@ -184,6 +182,7 @@ class HattoriAPI(_HTTPMethodDecorators):
         permissions: Any = NOT_SET,
         tags: list[str] | None = None,
         url_name_prefix: str | None = None,
+        include_in_schema: SchemaVisibility = True,
     ) -> None:
         """
         Add a router to this API.
@@ -195,6 +194,8 @@ class HattoriAPI(_HTTPMethodDecorators):
             permissions: Permissions override for this router
             tags: Tags for this router, replacing its own; nested routers
                 inherit them and add their own
+            include_in_schema: Limit this mount and its children to internal exports
+                with "internal", or omit them from all schemas with False.
             url_name_prefix: Prefix for URL names (required when mounting same router multiple times)
         """
         # Prevent adding routers after URLs have been generated
@@ -212,6 +213,7 @@ class HattoriAPI(_HTTPMethodDecorators):
             permissions=permissions,
             tags=tags,
             url_name_prefix=url_name_prefix,
+            include_in_schema=include_in_schema,
         )
 
     @property
@@ -294,7 +296,7 @@ class HattoriAPI(_HTTPMethodDecorators):
         for bound_router in bound_routers:
             for route_ops in bound_router.path_operations.values():
                 for operation in route_ops.operations:
-                    if not operation.include_in_schema:
+                    if operation.include_in_schema is False:
                         continue
                     for method in operation.methods:
                         op_id = get_operation_id(self, operation, bound_router, method)
@@ -349,23 +351,31 @@ class HattoriAPI(_HTTPMethodDecorators):
         *,
         path_prefix: str | None = None,
         path_params: dict[str, Any] | None = None,
+        include_internal: bool = False,
     ) -> OpenAPISchema:
         """The OpenAPI document for this API.
 
-        It is built once, on first use, and shared by every later call:
-        treat the result as read-only.
+        Set include_internal=True for an export that also includes operations
+        marked include_in_schema="internal". Each document is cached separately.
+        Treat the returned schema as read-only.
         """
+        if not isinstance(include_internal, bool):
+            raise ConfigError("include_internal must be a boolean.")
         if path_prefix is None:
             path_prefix = self.get_root_path(path_params or {})
-        schema = self._openapi_schema
+        schema = self._openapi_schemas.get(include_internal)
         if schema is None or not schema.is_current():
             # Building takes long enough that requests arriving together
             # should wait for one build rather than each run their own.
             with self._openapi_schema_lock:
-                schema = self._openapi_schema
+                schema = self._openapi_schemas.get(include_internal)
                 if schema is None or not schema.is_current():
-                    schema = get_schema(api=self, path_prefix=path_prefix)
-                    self._openapi_schema = schema
+                    schema = get_schema(
+                        api=self,
+                        path_prefix=path_prefix,
+                        include_internal=include_internal,
+                    )
+                    self._openapi_schemas[include_internal] = schema
         return schema.with_path_prefix(path_prefix)
 
     def get_openapi_operation_id(

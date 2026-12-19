@@ -60,6 +60,11 @@ class Command(BaseCommand):
             help="Specify api instance module",
         )
         parser.add_argument(
+            "--include-internal",
+            action="store_true",
+            help="Also export operations marked include_in_schema='internal'.",
+        )
+        parser.add_argument(
             "--output",
             dest="output",
             default=None,
@@ -83,7 +88,11 @@ class Command(BaseCommand):
 
     def handle(self, *args: Any, **options: Any) -> None:
         api = self._get_api_instance(options["api"])
-        schema = api.get_openapi_schema()
+        schema = (
+            api.get_openapi_schema(include_internal=True)
+            if options["include_internal"]
+            else api.get_openapi_schema()
+        )
         result = json_dumps(schema)
         if options["indent"] or options["sort_keys"]:
             # Laid out by the standard library, which can sort keys. Read back,

@@ -16,7 +16,13 @@ from django.views.decorators.csrf import csrf_exempt
 
 from hattori.constants import NOT_SET
 from hattori.errors import ConfigError
-from hattori.operation import PathOperations, _OperationKwargs, _OperationOptions
+from hattori.operation import (
+    PathOperations,
+    SchemaVisibility,
+    _OperationKwargs,
+    _OperationOptions,
+    _schema_visibility,
+)
 from hattori.security.permissions import validate_permissions
 from hattori.types import TCallable
 from hattori.utils import normalize_path, replace_path_param_notation
@@ -49,6 +55,7 @@ class RouterMount:
     inherited_auth: Any = NOT_SET
     inherited_permissions: Any = NOT_SET
     inherited_tags: list[str] | None = None
+    include_in_schema: SchemaVisibility = True
 
     # Effective auth/permissions priority:
     # 1. mount override (from the add_router auth/permissions params on this mount)
@@ -91,6 +98,7 @@ class _RouterRegistration:
     permissions: Any = NOT_SET
     tags: list[str] | None = None
     url_name_prefix: str | None = None
+    include_in_schema: SchemaVisibility = True
 
     def build_mounts(
         self,
@@ -100,6 +108,7 @@ class _RouterRegistration:
         inherited_auth: Any = NOT_SET,
         inherited_tags: list[str] | None = None,
         inherited_permissions: Any = NOT_SET,
+        inherited_visibility: SchemaVisibility = True,
     ) -> list[RouterMount]:
         mounts = self.router.build_routers(
             path,
@@ -110,6 +119,9 @@ class _RouterRegistration:
             mount_auth=self.auth,
             mount_permissions=self.permissions,
             mount_tags=self.tags,
+            mount_visibility=_schema_visibility(
+                inherited_visibility, self.include_in_schema
+            ),
         )
         if self.url_name_prefix is not None:
             for mount in mounts:
@@ -127,6 +139,7 @@ def _register_router(
     permissions: Any,
     tags: list[str] | None,
     url_name_prefix: str | None,
+    include_in_schema: SchemaVisibility,
 ) -> None:
     validate_permissions(permissions)
     if isinstance(router, str):
@@ -146,6 +159,7 @@ def _register_router(
             permissions=permissions,
             tags=tags,
             url_name_prefix=url_name_prefix,
+            include_in_schema=_schema_visibility(include_in_schema),
         )
     )
 
@@ -186,6 +200,9 @@ class BoundRouter:
             for operation in cloned_ops.operations:
                 # Bind to API
                 operation.api = self.api
+                operation.include_in_schema = _schema_visibility(
+                    self.mount.include_in_schema, operation.include_in_schema
+                )
 
                 auth_or_perms_changed = False
 
@@ -328,6 +345,7 @@ class Router(_HTTPMethodDecorators):
         auth: Any = NOT_SET,
         permissions: Any = NOT_SET,
         tags: list[str] | None = None,
+        include_in_schema: SchemaVisibility = True,
         by_alias: bool | None = None,
         exclude_unset: bool | None = None,
         exclude_defaults: bool | None = None,
@@ -338,6 +356,7 @@ class Router(_HTTPMethodDecorators):
         validate_permissions(permissions)
         self.permissions = permissions
         self.tags = tags
+        self.include_in_schema = _schema_visibility(include_in_schema)
         self.by_alias = by_alias
         self.exclude_unset = exclude_unset
         self.exclude_defaults = exclude_defaults
@@ -451,6 +470,7 @@ class Router(_HTTPMethodDecorators):
         permissions: Any = NOT_SET,
         tags: list[str] | None = None,
         url_name_prefix: str | None = None,
+        include_in_schema: SchemaVisibility = True,
     ) -> None:
         self._check_not_frozen()
         _register_router(
@@ -462,6 +482,7 @@ class Router(_HTTPMethodDecorators):
             permissions=permissions,
             tags=tags,
             url_name_prefix=url_name_prefix,
+            include_in_schema=include_in_schema,
         )
 
     def add_decorator(
@@ -486,6 +507,7 @@ class Router(_HTTPMethodDecorators):
         mount_auth: Any = NOT_SET,
         mount_permissions: Any = NOT_SET,
         mount_tags: list[str] | None = None,
+        mount_visibility: SchemaVisibility = True,
     ) -> list[RouterMount]:
         """
         Build mount configurations for this router and all child routers.
@@ -503,6 +525,7 @@ class Router(_HTTPMethodDecorators):
             mount_permissions: Permissions override from the add_router() call
                 for this mount
             mount_tags: Tags override from the add_router() call for this mount
+            mount_visibility: Schema visibility allowed by this mount and its parents
 
         Returns:
             List of RouterMount configurations for this router and all descendants
@@ -517,6 +540,9 @@ class Router(_HTTPMethodDecorators):
             auth=mount_auth,
             permissions=mount_permissions,
             tags=mount_tags,
+            include_in_schema=_schema_visibility(
+                mount_visibility, self.include_in_schema
+            ),
             inherited_decorators=list(inherited_decorators),
             inherited_auth=inherited_auth,
             inherited_permissions=inherited_permissions,
@@ -546,6 +572,7 @@ class Router(_HTTPMethodDecorators):
                     inherited_auth=child_auth,
                     inherited_tags=child_tags,
                     inherited_permissions=child_permissions,
+                    inherited_visibility=mount.include_in_schema,
                 )
             )
 
