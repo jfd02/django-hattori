@@ -1,6 +1,7 @@
+import asyncio
 import inspect
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Mapping, Sequence
+from collections.abc import Awaitable, Coroutine, Iterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from dataclasses import dataclass
 from typing import Any, Literal, get_args, get_origin
@@ -13,6 +14,7 @@ from hattori.responses import APIReturn
 from hattori.returns import (
     declared_responses,
     return_annotation_arms,
+    union_arms,
     without_metadata,
 )
 from hattori.utils import close_unawaited, is_async_callable
@@ -25,8 +27,8 @@ class Allow:
     """Pass a permission and scope the authorized operation to a context.
 
     Supply a fresh, unentered context manager for each request. Async operations
-    also accept async context managers. Streaming responses cannot use
-    permission contexts because Django reads their bodies after the operation.
+    also accept async context managers. The response must be fully rendered
+    before the operation returns, so streaming and deferred rendering are unsupported.
     """
 
     context_manager: AbstractContextManager[Any] | AbstractAsyncContextManager[Any]
@@ -40,6 +42,22 @@ class Allow:
 
 
 type _Verdict = bool | Allow | APIReturn | HttpResponseBase | None
+
+
+def _verdict_arms(arms: tuple[Any, ...]) -> Iterator[Any]:
+    """Unwrap one explicit awaitable, matching dispatch.
+
+    A sync check marked with inspect.markcoroutinefunction runs on the event
+    loop but still annotates its return as an awaitable.
+    """
+    for arm in arms:
+        annotation = without_metadata(arm)
+        origin = get_origin(annotation)
+        args = get_args(annotation)
+        if args and origin in (Awaitable, Coroutine, asyncio.Future, asyncio.Task):
+            yield from union_arms(args[-1])
+        else:
+            yield arm
 
 
 class BasePermission(ABC):
@@ -124,6 +142,8 @@ class BasePermission(ABC):
         }
         self.is_async = is_async_callable(self.check)
         arms = return_annotation_arms(self.check)
+        if arms:
+            arms = tuple(_verdict_arms(arms))
         declared = declared_responses(arms or (), f"{type(self).__name__}.check")
         self.permission_responses: dict[int, Any] = declared.schemas
         self.permission_descriptions: dict[int, list[str]] = declared.descriptions
@@ -166,7 +186,7 @@ def _can_return_falsy(arms: tuple[Any, ...] | None) -> bool:
 
     ``False`` or ``None`` is answered with the framework's own ``403``, so this
     answers "is that 403 *impossible*": anything it can't prove truthy counts.
-    An ``Allow``, an ``APIReturn`` and a ``Literal`` of truthy values all rule
+    An ``Allow``, a response and a ``Literal`` of truthy values all rule
     out a falsy result.
     """
     if arms is None:
@@ -179,7 +199,10 @@ def _can_return_falsy(arms: tuple[Any, ...] | None) -> bool:
                 return True
             continue
         cls = origin or arm
-        if not (isinstance(cls, type) and issubclass(cls, (Allow, APIReturn))):
+        if not (
+            isinstance(cls, type)
+            and issubclass(cls, (Allow, APIReturn, HttpResponseBase))
+        ):
             return True
     return False
 

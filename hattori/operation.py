@@ -14,6 +14,7 @@ from contextlib import (
 )
 from dataclasses import dataclass, replace
 from functools import partial
+from io import IOBase
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -131,14 +132,26 @@ def _rollback_returned_error(request: HttpRequest, result: Any) -> None:
 _SCOPED_STREAM_ERROR = "Allow contexts cannot be used with streaming responses."
 
 
+def _require_rendered(response: object) -> None:
+    # Django calls render() after the view returns, outside the grant. Let
+    # callers render explicitly so template middleware isn't silently bypassed.
+    if callable(getattr(response, "render", None)) and not getattr(
+        response, "is_rendered", False
+    ):
+        raise ConfigError(
+            "Allow contexts require a fully rendered response. "
+            "Call response.render() inside the view."
+        )
+
+
 def _close_stream_resources(response: StreamingHttpResponse) -> None:
     # Django exposes no body-only close. Calling response.close() here would
     # send request_finished before the request transaction has ended.
     closers = getattr(response, "_resource_closers", [])
-    for close in closers:
+    while closers:
+        close = closers.pop()
         with suppress(Exception):
             close()
-    closers.clear()
     response.closed = True
 
 
@@ -150,12 +163,26 @@ async def _areject_scoped_stream(response: StreamingHttpResponse) -> None:
         if aclose is not None:
             with suppress(Exception):
                 await aclose()
-    await sync_to_async(_close_stream_resources)(response)
+    # A sync iterator may also hold tokens from this task. Only move
+    # file cleanup to a worker thread.
+    file = getattr(response, "file_to_stream", None)
+    closers = getattr(response, "_resource_closers", [])
+    while closers:
+        close = closers.pop()
+        owner = getattr(close, "__self__", None)
+        with suppress(Exception):
+            if isinstance(owner, IOBase) or (file is not None and owner is file):
+                await sync_to_async(close)()
+            else:
+                close()
+    response.closed = True
     raise ConfigError(_SCOPED_STREAM_ERROR)
 
 
-def _reject_scoped_stream(response: StreamingHttpResponse) -> None:
-    if response.is_async:
+def _check_scoped_response(response: object) -> None:
+    if not isinstance(response, StreamingHttpResponse):
+        _require_rendered(response)
+    elif response.is_async:
         async_to_sync(_areject_scoped_stream)(response)
     else:
         _close_stream_resources(response)
@@ -216,6 +243,15 @@ class _Refused:
 
 type _CheckCall = tuple[Callable[[], Any], bool]
 type _CheckFailure = APIReturn | HttpResponseBase | _Refused
+
+
+async def _call_async_permission(
+    permission: BasePermission, request: HttpRequest, path_params: dict[str, Any]
+) -> Any:
+    # A marked coroutine function may create a Task as soon as it is called.
+    # Invoke it on the loop that will await it, even for a synchronous view.
+    result = _call_permission(permission, request, path_params)
+    return await result if inspect.isawaitable(result) else result
 
 
 def _call_permission(
@@ -601,8 +637,7 @@ class Guard:
             if outcome:
                 with _permission_contexts(outcome):
                     response = view()
-                    if isinstance(response, StreamingHttpResponse):
-                        _reject_scoped_stream(response)
+                    _check_scoped_response(response)
                     return response
         except Exception as exc:
             return self._with_auth_challenge(self._escaped_exception(request, exc))
@@ -638,7 +673,8 @@ class Guard:
 
         grants: list[Allow] = []
         for permission in self.permission_callbacks:
-            call = partial(_call_permission, permission, request, path_params)
+            check = _call_async_permission if permission.is_async else _call_permission
+            call = partial(check, permission, request, path_params)
             result = yield call, permission.is_async
             outcome = _permission_outcome(permission, result)
             if isinstance(outcome, Allow):
@@ -1017,8 +1053,8 @@ class Operation(Guard):
                 response = self._render_result(
                     request, result, temporal_response, self._stream_response
                 )
-                if outcome and isinstance(response, StreamingHttpResponse):
-                    _reject_scoped_stream(response)
+                if outcome:
+                    _check_scoped_response(response)
             _rollback_returned_error(request, result)
             return response
         except Exception as e:
@@ -1183,8 +1219,11 @@ class AsyncOperation(Operation):
                 )
                 if not isinstance(response, HttpResponseBase):
                     response = await response
-                if outcome and isinstance(response, StreamingHttpResponse):
-                    await _areject_scoped_stream(response)
+                if outcome:
+                    if isinstance(response, StreamingHttpResponse):
+                        await _areject_scoped_stream(response)
+                    else:
+                        _require_rendered(response)
             _rollback_returned_error(request, result)
             return response
         except Exception as e:

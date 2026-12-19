@@ -319,7 +319,11 @@ Hattori waits for **every permission to pass** before entering any context. Keep
 
 Async views accept async context managers and nonblocking sync ones. Both run in the view's task. Sync views require sync context managers.
 
+Keep setup lazy. In particular, `Allow(current_household.set(household_id))` would set the value during the check itself, before later permissions can deny the request. Use a context manager like `household_context` above.
+
 With Django's `ATOMIC_REQUESTS`, a returned typed error marks the request for rollback after the contexts exit. Cleanup can still use the database, and the rollback includes writes made during permission checks.
+
+**Finish rendering inside the view.** Django normally renders a `TemplateResponse` after the view returns. With `Allow`, return `response.render()` to render it while the context is active. An unrendered response raises `ConfigError`.
 
 **Streaming responses are incompatible with `Allow`.** Django consumes the body after the operation returns. Hattori raises `ConfigError` before calling a declared JSONL or SSE view if any permission grants a context. It also rejects a directly returned `StreamingHttpResponse`. For streams, use a permission that returns `True` on success and scope any household-specific work inside the iterator.
 

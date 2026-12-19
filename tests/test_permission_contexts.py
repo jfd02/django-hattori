@@ -1,11 +1,18 @@
 """Contexts granted by permissions belong to one authorized operation."""
 
 import asyncio
+import inspect
+from collections.abc import Awaitable, Coroutine
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
+from io import BytesIO
+from threading import get_ident
+from typing import Annotated, Any
 
 import pytest
-from django.http import HttpResponse, StreamingHttpResponse
+from django.http import FileResponse, HttpResponse, StreamingHttpResponse
+from django.template import engines
+from django.template.response import TemplateResponse
 from pydantic import field_serializer
 
 from hattori import JSONL, SSE, Allow, ApiError, BasePermission, HattoriAPI, Schema
@@ -398,3 +405,251 @@ def test_stream_restriction_depends_on_grant_for_this_request():
         client.get("/scoped")
     assert client.get("/denied").status_code == 403
     assert client.get("/public").content == b'"public"\n'
+
+
+type Decision = Allow | NotMember
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        Awaitable[Decision],
+        Annotated[Coroutine[Any, Any, Decision], "check"],
+        Allow | Awaitable[NotMember],
+    ],
+)
+def test_awaitable_denial_is_declared_and_sent(annotation):
+    async def deny():
+        return NotMember()
+
+    class Member(BasePermission):
+        def check(self, request):
+            return deny()
+
+    Member.check.__annotations__["return"] = annotation
+    api = HattoriAPI(permissions=[Member()])
+
+    @api.get("/view")
+    def view(request) -> str:
+        pytest.fail("denied")
+
+    response = TestClient(api).get("/view")
+    assert response.status_code == 403
+    assert response.json()["code"] == "not_member"
+    spec = api.get_openapi_schema(path_prefix="")
+    denied = spec["paths"]["/view"]["get"]["responses"][403]
+    assert denied["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/NotMember"
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "annotation",
+    [Awaitable[Decision], asyncio.Future[Decision], asyncio.Task[Decision]],
+)
+async def test_marked_coroutine_function_declares_awaited_response(annotation):
+    async def deny():
+        return NotMember()
+
+    class Member(BasePermission):
+        @inspect.markcoroutinefunction
+        def check(self, request):
+            return asyncio.create_task(deny())
+
+    Member.check.__annotations__["return"] = annotation
+    api = HattoriAPI(permissions=[Member()])
+
+    @api.get("/view")
+    async def view(request) -> str:
+        pytest.fail("denied")
+
+    response = await TestAsyncClient(api).get("/view")
+    assert response.status_code == 403
+    assert response.json()["code"] == "not_member"
+
+
+@pytest.mark.asyncio
+async def test_awaitable_verdict_on_async_view():
+    class Member(BasePermission):
+        def check(self, request, action) -> Awaitable[bool | Decision]:
+            async def decide():
+                if action == "grant":
+                    return Allow(nullcontext())
+                return False if action == "deny" else NotMember()
+
+            return decide()
+
+    api = HattoriAPI(permissions=[Member()])
+
+    @api.get("/{action}")
+    async def view(request, action: str) -> str:
+        return "ok"
+
+    client = TestAsyncClient(api)
+    assert (await client.get("/grant")).status_code == 200
+    assert (await client.get("/deny")).json() == {"detail": "Forbidden"}
+    assert (await client.get("/typed")).json()["code"] == "not_member"
+    spec = api.get_openapi_schema(path_prefix="")
+    denied = spec["paths"]["/{action}"]["get"]["responses"][403]
+    assert "anyOf" in denied["content"]["application/json"]["schema"]
+
+
+def test_template_must_be_rendered_inside_the_grant():
+    current = ContextVar("current", default="outside")
+
+    @contextmanager
+    def scope():
+        with current.set("inside"):
+            yield
+
+    api = HattoriAPI(permissions=[Scoped(scope)])
+    template = engines["django"].from_string("{{ current }}")
+
+    @api.get("/{mode}")
+    def view(request, mode: str) -> str:
+        response = TemplateResponse(request, template, {"current": current.get})
+        return response.render() if mode == "render" else response
+
+    api.docs.render_page = lambda request, api, **kwargs: TemplateResponse(
+        request, template
+    )
+    client = TestClient(api)
+    for path in ("/defer", "/docs"):
+        with pytest.raises(ConfigError, match="render"):
+            client.get(path)
+        assert current.get() == "outside"
+    assert client.get("/render").content == b"inside"
+    assert current.get() == "outside"
+
+
+@pytest.mark.asyncio
+async def test_scoped_async_view_cannot_defer_rendering():
+    api = HattoriAPI(permissions=[Scoped(nullcontext)])
+
+    @api.get("/")
+    async def view(request) -> str:
+        return TemplateResponse(request, "unused.html")
+
+    with pytest.raises(ConfigError, match="render"):
+        await TestAsyncClient(api).get("/")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("custom", [False, True])
+async def test_rejected_sync_iterator_unwinds_in_the_async_views_context(custom):
+    active = ContextVar("active", default="outside")
+    events = []
+
+    def body():
+        with active.set("inside"):
+            yield b"first"
+            pytest.fail("stream consumed")
+
+    class Iterator:
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            self.token = active.set("inside")
+            return b"first"
+
+        def close(self):
+            active.reset(self.token)
+
+    api = HattoriAPI(permissions=[Scoped(nullcontext)])
+
+    @api.get("/")
+    async def view(request) -> str:
+        stream = Iterator() if custom else body()
+        next(stream)
+        events.append(active.get())
+        return StreamingHttpResponse(stream)
+
+    with pytest.raises(ConfigError, match="streaming"):
+        await TestAsyncClient(api).get("/")
+    assert events == ["inside"]
+    assert active.get() == "outside"
+
+
+@pytest.mark.asyncio
+async def test_rejected_file_response_closes_off_the_event_loop():
+    closed = []
+
+    class File(BytesIO):
+        def close(self):
+            closed.append(get_ident())
+            super().close()
+
+    api = HattoriAPI(permissions=[Scoped(nullcontext)])
+
+    @api.get("/")
+    async def view(request) -> str:
+        return FileResponse(File(b"test"))
+
+    with pytest.raises(ConfigError, match="streaming"):
+        await TestAsyncClient(api).get("/")
+    assert len(closed) == 1
+    assert closed[0] != get_ident()
+
+
+def test_raw_permission_response_does_not_add_a_default_403():
+    class Member(BasePermission):
+        def check(self, request) -> Allow | NotMember | HttpResponse:
+            return HttpResponse(status=302)
+
+    api = HattoriAPI(permissions=[Member()])
+
+    @api.get("/view")
+    def view(request) -> str:
+        pytest.fail("redirected")
+
+    assert TestClient(api).get("/view").status_code == 302
+    spec = api.get_openapi_schema(path_prefix="")
+    denied = spec["paths"]["/view"]["get"]["responses"][403]
+    assert denied["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/NotMember"
+    }
+
+
+def test_marked_permission_can_create_a_task_on_a_sync_view():
+    async def decide(action):
+        return Allow(nullcontext()) if action == "ok" else NotMember()
+
+    class Member(BasePermission):
+        @inspect.markcoroutinefunction
+        def check(self, request, action) -> asyncio.Task[Decision]:
+            return asyncio.get_running_loop().create_task(decide(action))
+
+    api = HattoriAPI(permissions=[Member()])
+
+    @api.get("/{action}")
+    def view(request, action: str) -> str:
+        return "ok"
+
+    client = TestClient(api)
+    assert client.get("/ok").status_code == 200
+    assert client.get("/deny").json()["code"] == "not_member"
+
+
+def test_sync_auth_wrapper_stays_on_the_request_thread():
+    from hattori.security import HttpBearer
+
+    thread = get_ident()
+
+    class Auth(HttpBearer):
+        def __call__(self, request):
+            assert get_ident() == thread
+            return super().__call__(request)
+
+        async def authenticate(self, request, token):
+            return token
+
+    api = HattoriAPI(auth=Auth(), permissions=[Scoped(nullcontext)])
+
+    @api.get("/")
+    def view(request) -> str:
+        return request.auth
+
+    response = TestClient(api).get("/", headers={"Authorization": "Bearer alice"})
+    assert response.json() == "alice"
