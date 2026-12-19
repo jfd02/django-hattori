@@ -75,7 +75,7 @@ from hattori.utils import await_result, close_unawaited, is_async_callable
 if TYPE_CHECKING:
     from hattori import HattoriAPI  # pragma: no cover
 
-__all__ = ["Guard", "Operation", "PathOperations"]
+__all__ = ["Guard", "Operation", "PathOperations", "SchemaVisibility"]
 
 # Sentinel marking that a streamed generator produced no items at all.
 _NO_FIRST_ITEM = object()
@@ -886,17 +886,19 @@ class Guard:
         return model
 
 
-type SchemaVisibility = bool | Literal["internal"]
+type SchemaVisibility = Literal["public", "internal", "hidden"]
 
 
-def _schema_visibility(*settings: SchemaVisibility) -> SchemaVisibility:
-    """A child can narrow its parent's schema visibility, never widen it."""
+def _resolve_schema_visibility(*settings: SchemaVisibility) -> SchemaVisibility:
+    """Use the most restrictive setting across an operation and its mounts."""
     for value in settings:
-        if not isinstance(value, bool) and value != "internal":
-            raise ConfigError('include_in_schema must be True, False or "internal".')
-    if False in settings:
-        return False
-    return "internal" if "internal" in settings else True
+        if value not in ("public", "internal", "hidden"):
+            raise ConfigError(
+                'schema_visibility must be "public", "internal" or "hidden".'
+            )
+    if "hidden" in settings:
+        return "hidden"
+    return "internal" if "internal" in settings else "public"
 
 
 class _OperationKwargs(TypedDict, total=False):
@@ -912,7 +914,7 @@ class _OperationKwargs(TypedDict, total=False):
     exclude_defaults: bool | None
     exclude_none: bool | None
     url_name: str | None
-    include_in_schema: SchemaVisibility
+    schema_visibility: SchemaVisibility
     openapi_extra: dict[str, Any] | None
 
 
@@ -930,8 +932,11 @@ class _OperationOptions:
     exclude_defaults: bool | None = None
     exclude_none: bool | None = None
     url_name: str | None = None
-    include_in_schema: SchemaVisibility = True
+    schema_visibility: SchemaVisibility = "public"
     openapi_extra: dict[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        _resolve_schema_visibility(self.schema_visibility)
 
 
 class Operation(Guard):
@@ -990,7 +995,7 @@ class Operation(Guard):
         self.description = options.description or self.signature.docstring
         self.tags = options.tags
         self.deprecated = options.deprecated
-        self.include_in_schema = _schema_visibility(options.include_in_schema)
+        self.schema_visibility = options.schema_visibility
         self.openapi_extra = options.openapi_extra
 
         if hasattr(endpoint, "_hattori_contribute_to_operation"):
@@ -1060,7 +1065,7 @@ class Operation(Guard):
         cloned.description = self.description
         cloned.tags = list(self.tags) if self.tags else None
         cloned.deprecated = self.deprecated
-        cloned.include_in_schema = self.include_in_schema
+        cloned.schema_visibility = self.schema_visibility
         cloned.openapi_extra = dict(self.openapi_extra) if self.openapi_extra else None
 
         cloned.by_alias = self.by_alias

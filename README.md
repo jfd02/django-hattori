@@ -365,34 +365,40 @@ If you used `docs_decorator=`, migrate its access checks to `docs_auth=` before 
 
 ### Public and internal schemas
 
-Use `include_in_schema` on an operation, a `Router`, or an `add_router()` call to choose which documents describe an endpoint.
+Use `schema_visibility` on an operation, a `Router`, or an `add_router()` call to choose which documents describe an endpoint.
 
-| `include_in_schema` | HTTP schema and default export | Export with `include_internal=True` |
+| `schema_visibility` | HTTP schema and default export | Export with `include_internal=True` |
 | --- | --- | --- |
-| `True` (default) | Included | Included |
+| `"public"` (default) | Included | Included |
 | `"internal"` | Omitted | Included |
-| `False` | Omitted | Omitted |
+| `"hidden"` | Omitted | Omitted |
 
 ```python
 @router.get("/profile")
 def profile(request) -> Profile:
     return current_profile(request)
 
-@router.delete("/profile", include_in_schema="internal")
+@router.delete("/profile", schema_visibility="internal")
 def delete_profile(request) -> None:
     delete_current_profile(request)
 
+@router.post("/webhook", schema_visibility="hidden")
+def webhook(request, event: Event) -> None:
+    process_event(event)
+
 api.add_router("", router)
-api.add_router("/sync", sync_router, include_in_schema="internal")
+api.add_router("/sync", sync_router, schema_visibility="internal")
 
 app_schema = api.get_openapi_schema(include_internal=True)
 ```
 
-The most restrictive setting wins across an operation, its routers and their mounts. Use `Router(include_in_schema="internal")` to keep a whole group internal wherever it is mounted. Use a mount setting to restrict only that copy of a reused router. Hattori skips omitted operations before collecting request models, response models and authentication schemes.
+The most restrictive setting wins across an operation, its routers and their mounts. Use `Router(schema_visibility="internal")` to keep a whole group internal wherever it is mounted. Use a mount setting to restrict only that copy of a reused router. Hattori skips omitted operations before collecting request models, response models and authentication schemes.
 
 The HTTP endpoint always serves the default schema. Query parameters cannot select the internal export. For client generation, use the Python call above or run `python manage.py export_openapi_schema --include-internal`.
 
 **Visibility only affects documentation.** All routes remain callable and still need their own authentication and permissions. If you previously filtered by `operation.view_func.__name__`, move the visibility setting onto the operation or router and remove the name filter.
+
+**Migration** — Replace `include_in_schema=False` on routes, routers and mounts with `schema_visibility="hidden"`. Replace `include_in_schema="internal"` with `schema_visibility="internal"`. Omit `include_in_schema=True` to use the public default. Individual request parameters still use `include_in_schema=False` to omit them from both documents.
 
 ## More than one API
 

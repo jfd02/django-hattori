@@ -1056,7 +1056,7 @@ def test_operation_left_out_of_the_schema_may_reuse_an_operation_id():
     def first(request) -> None:
         pass
 
-    @api.get("/2", operation_id="shared", include_in_schema=False)
+    @api.get("/2", operation_id="shared", schema_visibility="hidden")
     def second(request) -> None:
         pass
 

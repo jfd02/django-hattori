@@ -182,7 +182,7 @@ class HattoriAPI(_HTTPMethodDecorators):
         permissions: Any = NOT_SET,
         tags: list[str] | None = None,
         url_name_prefix: str | None = None,
-        include_in_schema: SchemaVisibility = True,
+        schema_visibility: SchemaVisibility = "public",
     ) -> None:
         """
         Add a router to this API.
@@ -194,8 +194,8 @@ class HattoriAPI(_HTTPMethodDecorators):
             permissions: Permissions override for this router
             tags: Tags for this router, replacing its own; nested routers
                 inherit them and add their own
-            include_in_schema: Limit this mount and its children to internal exports
-                with "internal", or omit them from all schemas with False.
+            schema_visibility: Limit this mount and its children to internal exports
+                with "internal", or omit them from all schemas with "hidden".
             url_name_prefix: Prefix for URL names (required when mounting same router multiple times)
         """
         # Prevent adding routers after URLs have been generated
@@ -213,7 +213,7 @@ class HattoriAPI(_HTTPMethodDecorators):
             permissions=permissions,
             tags=tags,
             url_name_prefix=url_name_prefix,
-            include_in_schema=include_in_schema,
+            schema_visibility=schema_visibility,
         )
 
     @property
@@ -296,7 +296,7 @@ class HattoriAPI(_HTTPMethodDecorators):
         for bound_router in bound_routers:
             for route_ops in bound_router.path_operations.values():
                 for operation in route_ops.operations:
-                    if operation.include_in_schema is False:
+                    if operation.schema_visibility == "hidden":
                         continue
                     for method in operation.methods:
                         op_id = get_operation_id(self, operation, bound_router, method)
@@ -356,7 +356,7 @@ class HattoriAPI(_HTTPMethodDecorators):
         """The OpenAPI document for this API.
 
         Set include_internal=True for an export that also includes operations
-        marked include_in_schema="internal". Each document is cached separately.
+        marked schema_visibility="internal". Each document is cached separately.
         Treat the returned schema as read-only.
         """
         if not isinstance(include_internal, bool):

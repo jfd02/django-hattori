@@ -62,7 +62,7 @@ class Command(BaseCommand):
         parser.add_argument(
             "--include-internal",
             action="store_true",
-            help="Also export operations marked include_in_schema='internal'.",
+            help="Also export operations marked schema_visibility='internal'.",
         )
         parser.add_argument(
             "--output",

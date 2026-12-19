@@ -8,7 +8,7 @@ from django.core.management import call_command
 from django.test import Client
 from django.urls import path
 
-from hattori import HattoriAPI, Router, Schema
+from hattori import HattoriAPI, Query, Router, Schema
 from hattori.errors import ConfigError
 from hattori.openapi import get_schema
 from hattori.openapi.schema import OpenAPISchema
@@ -43,11 +43,11 @@ def api():
     def profile(request) -> str:
         return "profile"
 
-    @api.post("/profile", auth=AppKey(), include_in_schema="internal")
+    @api.post("/profile", auth=AppKey(), schema_visibility="internal")
     def update_profile(request, data: AppInput) -> AppResult:
         return {"accepted": bool(data.name)}
 
-    @api.post("/webhook", include_in_schema=False)
+    @api.post("/webhook", schema_visibility="hidden")
     def webhook(request, data: Webhook) -> str:
         return data.event
 
@@ -139,18 +139,20 @@ def test_reused_router_respects_the_most_restrictive_visibility_on_each_mount():
     parent = Router()
     child = Router()
 
-    @child.get("/ping", include_in_schema=True)
+    @child.get("/ping", schema_visibility="public")
     def ping(request) -> str:
         return "ok"
 
-    @child.get("/callback", include_in_schema=False)
+    @child.get("/callback", schema_visibility="hidden")
     def callback(request) -> str:
         return "received"
 
     parent.add_router("/child", child)
     api.add_router("/public", parent)
-    api.add_router("/app", parent, include_in_schema="internal", url_name_prefix="app")
-    api.add_router("/hidden", parent, include_in_schema=False, url_name_prefix="hidden")
+    api.add_router("/app", parent, schema_visibility="internal", url_name_prefix="app")
+    api.add_router(
+        "/hidden", parent, schema_visibility="hidden", url_name_prefix="hidden"
+    )
     public = api.get_openapi_schema(path_prefix="")
     internal = api.get_openapi_schema(path_prefix="", include_internal=True)
     assert set(public["paths"]) == {"/public/child/ping"}
@@ -158,7 +160,7 @@ def test_reused_router_respects_the_most_restrictive_visibility_on_each_mount():
         "/public/child/ping",
         "/app/child/ping",
     }
-    assert child.path_operations["/ping"].operations[0].include_in_schema is True
+    assert child.path_operations["/ping"].operations[0].schema_visibility == "public"
     assert TestClient(api).get("/hidden/child/callback").json() == "received"
 
 
@@ -173,7 +175,7 @@ def test_nested_mount_can_narrow_visibility_for_a_shared_child():
 
     parent.add_router("/one", child)
     parent.add_router(
-        "/two", child, include_in_schema="internal", url_name_prefix="two"
+        "/two", child, schema_visibility="internal", url_name_prefix="two"
     )
     api.add_router("/parent", parent)
     assert set(api.get_openapi_schema(path_prefix="")["paths"]) == {"/parent/one/ping"}
@@ -184,7 +186,7 @@ def test_nested_mount_can_narrow_visibility_for_a_shared_child():
 
 def test_internal_router_visibility_is_independent_of_endpoint_names():
     api = HattoriAPI()
-    router = Router(include_in_schema="internal")
+    router = Router(schema_visibility="internal")
 
     def rename(endpoint):
         @wraps(endpoint)
@@ -196,7 +198,7 @@ def test_internal_router_visibility_is_independent_of_endpoint_names():
 
     router.add_decorator(rename)
 
-    @router.get("/orders", include_in_schema=True)
+    @router.get("/orders", schema_visibility="public")
     def orders(request) -> list[int]:
         return [1]
 
@@ -216,7 +218,7 @@ def test_internal_operation_ids_must_be_unique_in_full_export():
     def first(request) -> str:
         return "one"
 
-    @api.get("/two", operation_id="shared", include_in_schema="internal")
+    @api.get("/two", operation_id="shared", schema_visibility="internal")
     def second(request) -> str:
         return "two"
 
@@ -224,18 +226,37 @@ def test_internal_operation_ids_must_be_unique_in_full_export():
         _ = api.urls
 
 
-@pytest.mark.parametrize("invalid", ["internl", "false", None, 1])
+@pytest.mark.parametrize("invalid", ["internl", "false", True, False, None, 1])
 def test_bad_visibility_is_rejected(invalid):
     api = HattoriAPI()
-    with pytest.raises(ConfigError, match="include_in_schema"):
-        Router(include_in_schema=invalid)
-    with pytest.raises(ConfigError, match="include_in_schema"):
-        api.add_router("", Router(), include_in_schema=invalid)
-    with pytest.raises(ConfigError, match="include_in_schema"):
+    with pytest.raises(ConfigError, match="schema_visibility"):
+        Router(schema_visibility=invalid)
+    with pytest.raises(ConfigError, match="schema_visibility"):
+        api.add_router("", Router(), schema_visibility=invalid)
+    with pytest.raises(ConfigError, match="schema_visibility"):
+        api.get("/", schema_visibility=invalid)
+    assert not api.default_router.path_operations
 
-        @api.get("/", include_in_schema=invalid)
-        def data(request) -> int:
-            return 1
+
+def test_include_in_schema_is_only_a_parameter_option():
+    api = HattoriAPI()
+    with pytest.raises(TypeError, match="include_in_schema"):
+        api.get("/", include_in_schema=False)
+    with pytest.raises(TypeError, match="include_in_schema"):
+        Router(include_in_schema=False)
+    with pytest.raises(TypeError, match="include_in_schema"):
+        api.add_router("", Router(), include_in_schema=False)
+
+    @api.get("/", schema_visibility="public")
+    def data(
+        request, visible: str, omitted: str = Query("", include_in_schema=False)
+    ) -> str:
+        return visible + omitted
+
+    for internal in (False, True):
+        schema = api.get_openapi_schema(path_prefix="", include_internal=internal)
+        parameters = schema["paths"]["/"]["get"]["parameters"]
+        assert [param["name"] for param in parameters] == ["visible"]
 
 
 @pytest.mark.parametrize("invalid", ["false", 1, None])

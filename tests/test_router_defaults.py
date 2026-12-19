@@ -69,7 +69,7 @@ def test_router_defaults(oparg, retdict, assertone, asserttwo):
 def test_custom_router_registration_hooks():
     class CustomRouter(Router):
         def api_operation(self, methods, path, **options):
-            assert options["include_in_schema"] is True
+            assert options["schema_visibility"] == "public"
             options["tags"] = ["custom"]
             return super().api_operation(methods, path, **options)
 

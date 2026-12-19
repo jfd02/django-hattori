@@ -239,8 +239,8 @@ class OpenAPISchema(dict):
                 operations = [
                     op
                     for op in route_ops.operations
-                    if op.include_in_schema is True
-                    or (self.include_internal and op.include_in_schema == "internal")
+                    if op.schema_visibility == "public"
+                    or (self.include_internal and op.schema_visibility == "internal")
                 ]
                 if not operations:
                     continue

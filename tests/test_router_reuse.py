@@ -331,7 +331,7 @@ class TestOperationClone:
             exclude_unset=True,
             exclude_defaults=True,
             exclude_none=True,
-            include_in_schema=False,
+            schema_visibility="hidden",
             url_name="custom_url_name",
             openapi_extra={"x-custom": "value"},
         )
@@ -353,7 +353,7 @@ class TestOperationClone:
         assert cloned.exclude_unset == original.exclude_unset
         assert cloned.exclude_defaults == original.exclude_defaults
         assert cloned.exclude_none == original.exclude_none
-        assert cloned.include_in_schema == original.include_in_schema
+        assert cloned.schema_visibility == original.schema_visibility
         assert cloned.url_name == original.url_name
         assert cloned.openapi_extra == original.openapi_extra
         assert cloned.openapi_extra is not original.openapi_extra  # Should be a copy
@@ -513,7 +513,7 @@ class TestCloneCompleteness:
             "description",
             "tags",
             "deprecated",
-            "include_in_schema",
+            "schema_visibility",
             "openapi_extra",
             "by_alias",
             "exclude_unset",
@@ -558,7 +558,7 @@ class TestCloneCompleteness:
             exclude_defaults=True,
             exclude_none=True,
             url_name="test_url",
-            include_in_schema=True,
+            schema_visibility="public",
             openapi_extra={"x-custom": "value"},
         )
 
@@ -601,7 +601,7 @@ class TestCloneCompleteness:
             "description",
             "tags",
             "deprecated",
-            "include_in_schema",
+            "schema_visibility",
             "openapi_extra",
             "url_name",
             # Response serialization options
