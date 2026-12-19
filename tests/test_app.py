@@ -61,9 +61,9 @@ def multiple(request) -> str:
     return f"this is {request.method}"
 
 
-@api.get("/html")
-def html(request) -> str:
-    return HttpResponse("html")
+@api.get("/raw")
+def raw(request) -> str:
+    return HttpResponse("raw", content_type="text/plain")
 
 
 @api.get("/file")
@@ -90,7 +90,7 @@ def file_response(request) -> str:
         ("get", "/multi", 200, "this is GET", False),
         ("post", "/multi", 200, "this is POST", False),
         ("patch", "/multi", 405, {"detail": "Method Not Allowed"}, False),
-        ("get", "/html", 200, b"html", False),
+        ("get", "/raw", 200, b"raw", False),
         ("get", "/file", 200, b"this is a file", True),
     ],
 )

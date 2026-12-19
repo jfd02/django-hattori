@@ -5,7 +5,6 @@ from typing import TYPE_CHECKING, Any
 
 from django.conf import settings
 from django.http import HttpRequest, HttpResponse
-from django.shortcuts import render
 
 from hattori.constants import NOT_SET
 from hattori.security.base import auth_attribute
@@ -95,26 +94,16 @@ class Redoc(DocsBase):
 def render_template(
     request: HttpRequest, template: str, template_cdn: str, context: dict[str, Any]
 ) -> HttpResponse:
-    """
-    I do not really want hattori to be required in INSTALLED_APPS to ease installation
-    so it automatically detects - if hattori is in INSTALLED_APPS - then we render with django.shortcuts.render
-    otherwise - rendering custom html with swagger js from cdn
-    """
+    """Load Django's template helpers only when serving the interactive docs."""
     if "hattori" in settings.INSTALLED_APPS:
+        from django.shortcuts import render
+
         return render(request, template, context)
-    else:
-        return _render_cdn_template(request, template_cdn, context)
 
-
-def _render_cdn_template(
-    request: HttpRequest, template_path: str, context: dict[str, Any] | None = None
-) -> HttpResponse:
-    "this is helper to find and render html template when hattori is not in INSTALLED_APPS"
     from django.template import RequestContext, Template
 
-    tpl = Template(Path(template_path).read_text())
-    html = tpl.render(RequestContext(request, context))
-    return HttpResponse(html)
+    tpl = Template(Path(template_cdn).read_text())
+    return HttpResponse(tpl.render(RequestContext(request, context)))
 
 
 def _csrf_needed(api: HattoriAPI) -> bool:

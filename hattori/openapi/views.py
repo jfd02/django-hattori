@@ -24,9 +24,10 @@ def default_home(
 ) -> HttpResponseBase:
     "This view is mainly needed to determine the full path for API operations"
     hint = ""
-    if settings.DEBUG:
-        docs_url = f"{request.path}{api.docs_url}".replace("//", "/")
-        hint = f"docs_url = {docs_url}"
+    if settings.DEBUG and api.openapi_url:
+        name = "docs_url" if api.docs_url else "openapi_url"
+        url = f"{request.path}{api.docs_url or api.openapi_url}".replace("//", "/")
+        hint = f"{name} = {url}"
     response = api.on_exception(request, Http404(hint))
     rollback_atomic_requests(request)
     return drop_stream_for_head(request, response)

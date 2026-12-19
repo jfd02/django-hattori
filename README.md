@@ -329,6 +329,8 @@ Return data matching the endpoint's response type. Hattori serializes it while t
 
 ## Who can see the docs
 
+For a JSON-only API, use `HattoriAPI(docs_url=None)`. This keeps `/api/openapi.json` available and removes the interactive docs route. No Django template engine is needed. Set `openapi_url=None` to disable both routes.
+
 `/api/docs` and `/api/openapi.json` are guarded like the API's own operations: pass `auth=` (or `permissions=`) to `HattoriAPI` and a request for the docs has to pass the same checks. An API with no API-wide auth has public docs.
 
 `docs_auth=` guards them differently from the API:

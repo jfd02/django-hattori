@@ -11,7 +11,6 @@ from typing import Annotated, Any
 
 import pytest
 from django.http import FileResponse, HttpResponse, StreamingHttpResponse
-from django.template.response import TemplateResponse
 from pydantic import field_serializer
 
 from hattori import JSONL, SSE, Allow, ApiError, BasePermission, HattoriAPI, Schema
@@ -494,6 +493,11 @@ async def test_awaitable_verdict_on_async_view():
     assert "anyOf" in denied["content"]["application/json"]["schema"]
 
 
+class DeferredResponse(HttpResponse):
+    def render(self):
+        pytest.fail("Deferred response escaped its permission context")
+
+
 def test_scoped_view_and_docs_reject_deferred_rendering():
     current = ContextVar("current", default="outside")
 
@@ -507,12 +511,10 @@ def test_scoped_view_and_docs_reject_deferred_rendering():
     @api.get("/{mode}")
     def view(request, mode: str) -> str:
         if mode == "defer":
-            return TemplateResponse(request, "unused.html")
+            return DeferredResponse()
         return current.get()
 
-    api.docs.render_page = lambda request, api, **kwargs: TemplateResponse(
-        request, "unused.html"
-    )
+    api.docs.render_page = lambda request, api, **kwargs: DeferredResponse()
     client = TestClient(api)
     for path in ("/defer", "/docs"):
         with pytest.raises(ConfigError, match="deferred rendering"):
@@ -528,7 +530,7 @@ async def test_scoped_async_view_cannot_defer_rendering():
 
     @api.get("/")
     async def view(request) -> str:
-        return TemplateResponse(request, "unused.html")
+        return DeferredResponse()
 
     with pytest.raises(ConfigError, match="render"):
         await TestAsyncClient(api).get("/")
