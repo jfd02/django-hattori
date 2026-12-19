@@ -32,9 +32,3 @@ def reload_hattori_settings(*args: Any, setting: str, **kwargs: Any) -> None:
     # Keep the object alive for modules that have already imported it.
     for field_name in Settings.model_fields:
         setattr(settings, field_name, getattr(updated_settings, field_name))
-
-
-if hasattr(django_settings, "NINJA_DOCS_VIEW"):
-    raise Exception(
-        "NINJA_DOCS_VIEW is removed. Use HattoriAPI(docs=...) instead"
-    )  # pragma: no cover

@@ -13,7 +13,6 @@ import pytest
 from openapi_contract import export_contract, validate_response
 
 from hattori import ApiError, HattoriAPI, Schema
-from hattori.openapi.docs import _csrf_needed
 from hattori.responses import resolve_api_return_schema
 from hattori.security import APIKeyCookie, HttpBearer
 from hattori.security.base import auth_layers
@@ -212,17 +211,6 @@ def test_wrapped_cookie_auth_documents_its_csrf_403(wrap):
     assert document["paths"]["/api/view"]["post"]["security"] == [{"Cookie": []}]
 
 
-@pytest.mark.parametrize(
-    "wrap",
-    [lambda auth: auth, functools.partial, logged],
-    ids=["direct", "partial", "wrapped"],
-)
-def test_docs_ask_for_a_csrf_token_behind_wrapped_cookie_auth(wrap):
-    assert _csrf_needed(HattoriAPI(auth=wrap(Cookie()))) is True
-    assert _csrf_needed(HattoriAPI(auth=wrap(Cookie(csrf=False)))) is False
-    assert _csrf_needed(HattoriAPI(auth=wrap(Bearer()))) is False
-
-
 def test_what_a_wrapper_declares_comes_before_what_it_wraps():
     """A wrapper may answer for itself, and then its own declarations stand."""
 
@@ -237,7 +225,6 @@ def test_what_a_wrapper_declares_comes_before_what_it_wraps():
     admins_only.auth_responses = {403: resolve_api_return_schema(WrongRole)}
     scheme = {"type": "apiKey", "in": "header", "name": "X-Token"}
     admins_only.openapi_security_schema = scheme
-    admins_only.csrf = True
 
     api = _api(admins_only)
     document = export_contract(api)
@@ -249,14 +236,12 @@ def test_what_a_wrapper_declares_comes_before_what_it_wraps():
     validate_response(document, "/api/view", denied)
     assert _schema(document, "403") == WRONG_ROLE
     assert document["components"]["securitySchemes"] == {"function": scheme}
-    assert _csrf_needed(HattoriAPI(auth=admins_only)) is True
 
 
-def test_docs_csrf_token_follows_what_the_wrapper_declares():
+def test_wrapper_cannot_hide_cookie_auth_csrf_403():
     wrapper = logged(Cookie())
     wrapper.csrf = False
 
-    assert _csrf_needed(HattoriAPI(auth=wrapper)) is False
     # The cookie auth underneath checks CSRF all the same, so the 403 stays.
     document = export_contract(_api(wrapper, method="post"))
     assert _schema(document, "403", method="post") == HTTP_ERROR

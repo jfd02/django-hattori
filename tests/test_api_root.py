@@ -3,7 +3,7 @@
 import pytest
 from django.http import Http404
 from django.test import Client
-from django.urls import Resolver404, path, resolve
+from django.urls import Resolver404, path, resolve, reverse
 
 from hattori import HattoriAPI
 
@@ -38,16 +38,33 @@ def test_api_root_answers_with_the_api_404(client):
     assert response.json() == {"detail": "Not Found"}
 
 
-def test_api_root_names_the_docs_url_in_debug(client, settings):
+def test_api_root_names_the_custom_schema_url_in_debug(client, settings):
     settings.DEBUG = True
+    api = HattoriAPI(openapi_url="/spec.json")
+    settings.ROOT_URLCONF = (path("api/", api.urls),)
+    assert client.get("/api/").json() == {
+        "detail": "Not Found: openapi_url = /api/spec.json"
+    }
+    assert reverse(f"{api.urls_namespace}:openapi-json") == "/api/spec.json"
+    assert client.get("/api/spec.json").json()["openapi"]
 
-    assert client.get("/api/").json() == {"detail": "Not Found: docs_url = /api/docs"}
+
+def test_application_can_register_a_docs_route(client, settings):
+    api = HattoriAPI()
+
+    @api.get("/docs")
+    def documents(request) -> list[str]:
+        return ["invoice"]
+
+    settings.ROOT_URLCONF = (path("api/", api.urls),)
+    assert client.get("/api/docs").json() == ["invoice"]
+    assert "/api/docs" in client.get("/api/openapi.json").json()["paths"]
 
 
 def test_json_api_and_schema_without_a_template_engine(client, settings):
     settings.TEMPLATES = []
     settings.DEBUG = True
-    api = HattoriAPI(docs_url=None)
+    api = HattoriAPI()
 
     @api.get("/data")
     def data(request) -> str:
@@ -63,7 +80,7 @@ def test_json_api_and_schema_without_a_template_engine(client, settings):
     }
 
 
-def test_no_docs_hint_when_schema_is_disabled(client, settings):
+def test_no_schema_hint_when_schema_is_disabled(client, settings):
     settings.DEBUG = True
     settings.ROOT_URLCONF = (path("api/", HattoriAPI(openapi_url=None).urls),)
     assert client.get("/api/").json() == {"detail": "Not Found"}

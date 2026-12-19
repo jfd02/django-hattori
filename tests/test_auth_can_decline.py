@@ -18,7 +18,6 @@ from hattori.testing import TestAsyncClient, TestClient
 
 HTTP_ERROR = {"$ref": "#/components/schemas/HttpErrorResponse"}
 NO_KEY = {"$ref": "#/components/schemas/NoKey"}
-DOCS_URLS = ["/docs", "/openapi.json"]
 
 
 class Out(Schema):
@@ -346,8 +345,8 @@ def test_header_auth_declines_by_itself_so_cannot_say_it_never_does():
         client.get("/view")
 
 
-@pytest.mark.parametrize("url", DOCS_URLS)
-def test_docs_hold_their_auth_to_it(url):
+def test_schema_checks_its_auth_result():
+    url = "/openapi.json"
     assert TestClient(HattoriAPI(docs_auth=Key())).get(url).json()["code"] == "no_key"
     with pytest.raises(ConfigError, match="has can_decline=False"):
         TestClient(HattoriAPI(docs_auth=Broken())).get(url)

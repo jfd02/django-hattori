@@ -205,10 +205,12 @@ def test_endpoint_errors_head_and_mount_overrides():
 def test_documentation_guard_challenge_and_explicit_header():
     api = HattoriAPI()
     guard = Guard(api, auth=Bearer())
-    response = guard.refuse(RequestFactory().get("/docs"), {})
+    response = guard.refuse(RequestFactory().get("/openapi.json"), {})
     assert response.status_code == 401
     assert response["WWW-Authenticate"] == "Bearer"
-    request = RequestFactory().get("/docs", HTTP_AUTHORIZATION="Bearer explicit")
+    request = RequestFactory().get(
+        "/openapi.json", HTTP_AUTHORIZATION="Bearer explicit"
+    )
     response = guard.refuse(request, {})
     assert response["WWW-Authenticate"] == 'Bearer error="invalid_token"'
 

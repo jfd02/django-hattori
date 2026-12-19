@@ -468,7 +468,7 @@ class Guard:
     """The auth and permissions in front of a view, and the answers they give.
 
     An :class:`Operation` is a guard with an endpoint behind it. A view that is
-    not an operation, such as the docs, is put behind one on its own.
+    not an operation, such as the OpenAPI schema, is put behind one on its own.
     """
 
     def __init__(

@@ -6,7 +6,6 @@ from django.http import Http404, HttpRequest, HttpResponse
 from django.http.response import HttpResponseBase
 
 from hattori.constants import NOT_SET
-from hattori.openapi.docs import DocsBase
 from hattori.operation import (
     Guard,
     drop_stream_for_head,
@@ -25,44 +24,36 @@ def default_home(
     "This view is mainly needed to determine the full path for API operations"
     hint = ""
     if settings.DEBUG and api.openapi_url:
-        name = "docs_url" if api.docs_url else "openapi_url"
-        url = f"{request.path}{api.docs_url or api.openapi_url}".replace("//", "/")
-        hint = f"{name} = {url}"
+        url = f"{request.path}{api.openapi_url}".replace("//", "/")
+        hint = f"openapi_url = {url}"
     response = api.on_exception(request, Http404(hint))
     rollback_atomic_requests(request)
     return drop_stream_for_head(request, response)
 
 
-def openapi_json(request: HttpRequest, api: HattoriAPI, **kwargs: Any) -> HttpResponse:
-    schema = api.get_openapi_schema(path_params=kwargs)
-    return JsonResponse(schema)
+def get_schema_view(api: HattoriAPI) -> Callable[..., HttpResponseBase]:
+    """Apply the API's checks to the schema unless docs_auth overrides them."""
 
+    def openapi_json(request: HttpRequest, **kwargs: Any) -> HttpResponse:
+        return JsonResponse(api.get_openapi_schema(path_params=kwargs))
 
-def openapi_view(request: HttpRequest, api: HattoriAPI, **kwargs: Any) -> HttpResponse:
-    docs: DocsBase = api.docs
-    return docs.render_page(request, api, **kwargs)
-
-
-def guard_docs(
-    api: HattoriAPI, view: Callable[..., HttpResponse]
-) -> Callable[..., HttpResponseBase]:
-    """Put a docs view behind the checks the API's own operations run.
-
-    Unless ``docs_auth`` says otherwise, the docs are no more public than the
-    API they describe: they take the API-wide ``auth`` and ``permissions``.
-    """
     if api.docs_auth is NOT_SET:
         auth, permissions = api.auth, api.permissions
     else:
         auth, permissions = api.docs_auth, None
-    # The docs answer with a page of their own: a 200 that no model renders.
-    page = DeclaredResponses({200: type(None)})
-    guard = Guard(api, auth=auth, permissions=permissions, responses=page)
+    guard = Guard(
+        api,
+        auth=auth,
+        permissions=permissions,
+        responses=DeclaredResponses({200: type(None)}),
+    )
     if not (guard.auth_callbacks or guard.permission_callbacks):
-        return view
+        return openapi_json
 
     def guarded(request: HttpRequest, **kwargs: Any) -> HttpResponseBase:
-        response = guard.guard_view(request, kwargs, lambda: view(request, **kwargs))
+        response = guard.guard_view(
+            request, kwargs, lambda: openapi_json(request, **kwargs)
+        )
         return drop_stream_for_head(request, response)
 
     return guarded

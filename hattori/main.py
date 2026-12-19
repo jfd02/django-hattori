@@ -23,7 +23,6 @@ from hattori.errors import (
 )
 from hattori.exception_handlers import set_default_exc_handlers
 from hattori.openapi import get_schema
-from hattori.openapi.docs import DocsBase, Swagger
 from hattori.openapi.schema import OpenAPISchema, get_operation_id
 from hattori.openapi.urls import (
     get_openapi_urls,
@@ -69,8 +68,7 @@ class HattoriAPI(_HTTPMethodDecorators):
         version: str = "1.0.0",
         description: str = "",
         openapi_url: str | None = "/openapi.json",
-        docs: DocsBase | None = None,
-        docs_url: str | None = "/docs",
+        docs_url: None = None,
         docs_decorator: Callable[[TCallable], TCallable] | None = None,
         docs_auth: collections.abc.Sequence[Callable[..., Any]]
         | Callable[..., Any]
@@ -97,13 +95,12 @@ class HattoriAPI(_HTTPMethodDecorators):
             version: The API version.
             urls_namespace: The Django URL namespace for the API. If not provided, the namespace will be ``"api-" + self.version``.
                 APIs mounted in the same URLconf each need their own.
-            openapi_url: The relative URL to serve the openAPI spec.
-            openapi_extra: Additional attributes for the openAPI spec.
-            docs_url: The relative URL to serve the API docs.
-            docs_decorator: A decorator applied to the docs and openAPI spec views.
-            docs_auth: Authentication for the docs and the openAPI spec. Left
-                unset they are guarded like the API's own operations, by ``auth``
-                and ``permissions``; ``None`` makes them public.
+            openapi_url: The relative URL for the OpenAPI schema, or None to disable it.
+            openapi_extra: Additional attributes for the OpenAPI schema.
+            docs_url: Only None is accepted for compatibility with older configurations.
+            docs_decorator: A decorator applied to the OpenAPI schema view.
+            docs_auth: By default the schema inherits API-wide authentication and
+                permissions. Set this to replace both checks or to None for public access.
             servers: List of target hosts used in openAPI spec.
             auth (Callable[..., Any] | Sequence[Callable[..., Any]] | NOT_SET_TYPE | None): Authentication class
             renderer: Default response renderer
@@ -112,8 +109,11 @@ class HattoriAPI(_HTTPMethodDecorators):
         self.version = version
         self.description = description
         self.openapi_url = openapi_url
-        self.docs = docs or Swagger()
-        self.docs_url = docs_url
+        if docs_url is not None:
+            raise ConfigError(
+                "Hattori no longer serves interactive documentation. Remove docs_url "
+                "and use openapi_url to configure the JSON schema endpoint."
+            )
         self.docs_decorator = docs_decorator
         self.servers = servers or []
         self.urls_namespace = urls_namespace or f"api-{self.version}"
@@ -318,14 +318,10 @@ class HattoriAPI(_HTTPMethodDecorators):
                         seen[op_id] = operation.view_func
 
     def get_root_path(self, path_params: dict[str, Any]) -> str:
-        return self._own_url("api-root", path_params)
-
-    def _own_url(self, name: str, path_params: dict[str, Any]) -> str:
-        """The url of one of the API's own views, found by its namespace."""
         error = shared_namespace_error(self, get_resolver(get_urlconf()))
         if error:
             raise ConfigError(error)
-        return reverse(f"{self.urls_namespace}:{name}", kwargs=path_params)
+        return reverse(f"{self.urls_namespace}:api-root", kwargs=path_params)
 
     def create_response(
         self,

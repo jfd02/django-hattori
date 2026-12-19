@@ -469,7 +469,7 @@ async def test_async_handler_answers_for_an_async_view_on_its_event_loop():
     assert loops == [asyncio.get_running_loop()] * 3
 
 
-def test_async_handler_answers_a_refusal_on_the_docs():
+def test_async_handler_answers_a_refusal_on_the_schema():
     loops = []
     api = HattoriAPI(auth=_declines)
 
@@ -478,7 +478,7 @@ def test_async_handler_answers_a_refusal_on_the_docs():
         loops.append(asyncio.get_running_loop())
         return api.create_response(request, {"status": exc.status_code}, status=401)
 
-    assert TestClient(api).get("/docs").json() == {"status": 401}
+    assert TestClient(api).get("/openapi.json").json() == {"status": 401}
     assert len(loops) == 1
 
 

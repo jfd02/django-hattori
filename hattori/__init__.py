@@ -44,7 +44,6 @@ from hattori.http_errors import (
     set_default_error_body,
 )
 from hattori.main import HattoriAPI
-from hattori.openapi.docs import Redoc, Swagger
 from hattori.params import (
     Body,
     BodyEx,
@@ -97,8 +96,6 @@ __all__ = [
     "FilterSchema",
     "FilterLookup",
     "FilterConfigDict",
-    "Swagger",
-    "Redoc",
     "PatchDict",
     "PatchName",
     "SSE",

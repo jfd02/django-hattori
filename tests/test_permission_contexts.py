@@ -227,7 +227,7 @@ async def test_async_cancellation_unwinds_the_context():
     assert events == ["enter", "exit"]
 
 
-def test_api_permission_wraps_docs():
+def test_api_permission_wraps_schema_generation():
     active = ContextVar("active", default=False)
 
     @contextmanager
@@ -237,12 +237,14 @@ def test_api_permission_wraps_docs():
 
     api = HattoriAPI(permissions=[Scoped(scope)])
 
-    def render_page(request, api, **kwargs):
-        assert active.get()
-        return HttpResponse("docs")
+    get_schema = api.get_openapi_schema
 
-    api.docs.render_page = render_page
-    assert TestClient(api).get("/docs").content == b"docs"
+    def schema(**kwargs):
+        assert active.get()
+        return get_schema(**kwargs)
+
+    api.get_openapi_schema = schema
+    assert TestClient(api).get("/openapi.json").json()["openapi"]
     assert not active.get()
 
 
@@ -278,7 +280,7 @@ def test_suppressing_an_exception_cannot_allow_a_request_to_continue():
 
 
 @pytest.mark.parametrize("fail_at", ["enter", "exit"])
-def test_docs_context_errors_reach_handlers_once(fail_at):
+def test_schema_context_errors_reach_handlers_once(fail_at):
     @contextmanager
     def scope():
         if fail_at == "enter":
@@ -295,9 +297,8 @@ def test_docs_context_errors_reach_handlers_once(fail_at):
         return HttpResponse(status=exc.status_code)
 
     client = TestClient(api)
-    for url in ("/docs", "/openapi.json"):
-        assert client.get(url).status_code == 403
-    assert handled == [fail_at, fail_at]
+    assert client.get("/openapi.json").status_code == 403
+    assert handled == [fail_at]
 
 
 def test_scoped_stream_is_rejected_before_priming():
@@ -498,7 +499,7 @@ class DeferredResponse(HttpResponse):
         pytest.fail("Deferred response escaped its permission context")
 
 
-def test_scoped_view_and_docs_reject_deferred_rendering():
+def test_scoped_view_rejects_deferred_rendering():
     current = ContextVar("current", default="outside")
 
     @contextmanager
@@ -514,12 +515,10 @@ def test_scoped_view_and_docs_reject_deferred_rendering():
             return DeferredResponse()
         return current.get()
 
-    api.docs.render_page = lambda request, api, **kwargs: DeferredResponse()
     client = TestClient(api)
-    for path in ("/defer", "/docs"):
-        with pytest.raises(ConfigError, match="deferred rendering"):
-            client.get(path)
-        assert current.get() == "outside"
+    with pytest.raises(ConfigError, match="deferred rendering"):
+        client.get("/defer")
+    assert current.get() == "outside"
     assert client.get("/data").json() == "inside"
     assert current.get() == "outside"
 

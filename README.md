@@ -9,8 +9,8 @@
 **Key features:**
 
   - **Easy**: Designed to be easy to use and intuitive.
-  - **Fast to code**: Type hints and automatic docs lets you focus only on business logic.
-  - **Standards-based**: Based on the open standards for APIs: **OpenAPI** (previously known as Swagger) and **JSON Schema**.
+  - **Fast to code** — Hattori generates the API schema from your type hints.
+  - **Standards-based** — Hattori supports **OpenAPI** and **JSON Schema**.
   - **Django friendly**: good integration with the Django core and ORM.
 
 ---
@@ -182,7 +182,7 @@ The annotation is held to its word at runtime: returning a response it doesn't d
 - **Multiple responses** — `UserRegistered | UsernameTaken` union types map directly to OpenAPI response schemas
 - **Auth** — `401 Unauthorized` is auto-documented when `auth=` is set, unless the auth says it never declines, and `403 Forbidden` when a permission can deny the request
 - **422 errors** — validation error responses are added to the schema automatically
-- **Interactive docs** — visit `/api/docs` for Swagger UI with everything above
+- **OpenAPI schema** — fetch `/api/openapi.json` for the generated schema
 
 ## Multi-variant auth errors
 
@@ -240,7 +240,7 @@ The default `401` is then left out of the spec for the operations it guards, and
 On a `401` response, Hattori advertises the operation's configured HTTP authentication
 schemes in `WWW-Authenticate`: `Bearer` for `HttpBearer`, and `Basic realm="api"` for
 `HttpBasicAuth`. This covers returned errors and exception handlers, sync and async
-operations, and authentication guarding the documentation. An explicit response header
+operations, and authentication guarding the OpenAPI schema. An explicit response header
 always wins. Other status codes are left alone.
 
 Override `www_authenticate` on your auth class to set a realm or use a custom scheme:
@@ -327,13 +327,11 @@ Return data matching the endpoint's response type. Hattori serializes it while t
 
 **Streaming responses are incompatible with `Allow`.** Django consumes the body after the operation returns. Hattori raises `ConfigError` before calling a declared JSONL or SSE view if any permission grants a context. It also rejects a directly returned `StreamingHttpResponse`. For streams, use a permission that returns `True` on success and scope any household-specific work inside the iterator.
 
-## Who can see the docs
+## OpenAPI schema
 
-For a JSON-only API, use `HattoriAPI(docs_url=None)`. This keeps `/api/openapi.json` available and removes the interactive docs route. No Django template engine is needed. Set `openapi_url=None` to disable both routes.
+Hattori serves the schema as JSON at `/openapi.json` relative to the API mount point. An API mounted at `/api/` exposes `/api/openapi.json`. Change the path with `openapi_url=` or set `openapi_url=None` to disable the endpoint. You can still call `api.get_openapi_schema()` in Python.
 
-`/api/docs` and `/api/openapi.json` are guarded like the API's own operations: pass `auth=` (or `permissions=`) to `HattoriAPI` and a request for the docs has to pass the same checks. An API with no API-wide auth has public docs.
-
-`docs_auth=` guards them differently from the API:
+By default, requests for the schema use the API-wide `auth` and `permissions` checks. Setting `docs_auth` replaces both checks for this endpoint. Use `docs_auth=None` to make the schema public.
 
 ```python
 from hattori.security import django_auth
@@ -342,7 +340,9 @@ api = HattoriAPI(auth=BearerAuth(), docs_auth=django_auth)  # logged-in users
 api = HattoriAPI(auth=BearerAuth(), docs_auth=None)         # everyone
 ```
 
-A browser can't attach a bearer token or an API-key header to a page load, so an API that authenticates by header needs one of these for Swagger UI to open. A key in the query string does work: the page passes its query string on when it fetches the schema. `docs_decorator=` still wraps both views, and runs before either check.
+`docs_decorator=` wraps the schema view and runs before the access checks.
+
+**Upgrading from the built-in UI** — Hattori no longer registers `/docs` or needs a Django template engine. Remove imports of `Swagger` and `Redoc`, the `docs=` argument, and any custom `docs_url` path. Existing `docs_url=None` settings are harmless. To keep an interactive UI, point a separate viewer at the schema endpoint.
 
 ## More than one API
 
@@ -358,7 +358,7 @@ urlpatterns = [
 ]
 ```
 
-Two APIs that share a namespace fail Django's system check (`hattori.E001`), and their docs and schema raise `ConfigError` rather than describe each other.
+Two APIs that share a namespace fail Django's system check (`hattori.E001`), and schema generation raises `ConfigError` for both APIs.
 
 ## Naming a schema in the spec
 
