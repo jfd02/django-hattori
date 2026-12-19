@@ -282,9 +282,44 @@ class IsHouseholdAdmin(BasePermission):
         return is_admin(request.auth, household_id)
 ```
 
-`check` returns `True` to allow the request, `False` or `None` to refuse it with a 403, or a response of its own to refuse it with: a typed error such as `Forbidden`, or an `HttpResponse`. Any other value raises a `ConfigError`: a result that is only truthy, such as a method the check forgot to call, is never read as a pass.
+`check` returns `True` or `Allow(context_manager)` to allow the request, `False` or `None` to refuse it with a 403, or a response of its own such as a typed `Forbidden` or an `HttpResponse`. Any other value raises a `ConfigError`, even if it's truthy.
 
 `AuthedRequest` is annotation-only: the object your view actually receives is Django's own `WSGIRequest`/`ASGIRequest`, so don't use it with `isinstance`. Only operations with `auth=` set populate `auth` — annotating an unauthenticated view with it claims an attribute that won't be there.
+
+## Permission contexts
+
+Return `Allow` with a fresh context manager to make the authorized household available to code called by the view. For example, a service such as `tags_for_current_household()` can read `current_household.get()` without taking the request as an argument.
+
+```python
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+from hattori import Allow, BasePermission
+
+current_household = ContextVar[str]("current_household")
+
+@contextmanager
+def household_context(household_id):
+    with current_household.set(household_id):
+        yield
+
+class HouseholdMember(BasePermission):
+    def check(self, request, household_id: str) -> Allow | NotHouseholdMember:
+        if not is_member(request.auth, household_id):
+            return NotHouseholdMember()
+        return Allow(household_context(household_id))
+
+@router.get("/households/{household_id}/tags", auth=USER_AUTH,
+            permissions=[HouseholdMember()])
+def list_tags(request, household_id: str) -> list[Tag]:
+    return tags_for_current_household()
+```
+
+Hattori waits for **every permission to pass** before entering any context. Keep setup inside the context manager so a later denial skips it. Contexts enter in permission order, cover input validation, the view and response rendering, then exit in reverse order. If setup or the operation raises, the entered contexts unwind before Hattori handles the exception.
+
+Async views accept async context managers and nonblocking sync ones. Both run in the view's task. Sync views require sync context managers.
+
+For streaming responses, the context ends when Hattori returns the response to Django. Hattori primes a declared stream inside the context, but Django consumes the remaining items outside it. Give deferred work its own context if it needs one.
 
 ## Who can see the docs
 

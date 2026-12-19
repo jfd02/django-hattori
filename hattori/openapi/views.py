@@ -61,10 +61,10 @@ def guard_docs(
         return view
 
     def guarded(request: HttpRequest, **kwargs: Any) -> HttpResponseBase:
-        denied = guard.refuse(request, kwargs)
-        if denied is not None:
-            # A handler, or the auth itself, may refuse with a stream.
-            return drop_stream_for_head(request, denied)
-        return view(request, **kwargs)
+        with guard.authorize(request, kwargs) as denied:
+            if denied is not None:
+                # A handler, or the auth itself, may refuse with a stream.
+                return drop_stream_for_head(request, denied)
+            return view(request, **kwargs)
 
     return guarded

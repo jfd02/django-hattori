@@ -1,7 +1,11 @@
 import inspect
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, AbstractContextManager
+from dataclasses import dataclass
 from typing import Any, Literal, get_args, get_origin
+
+from django.http.response import HttpResponseBase
 
 from hattori.constants import NOT_SET
 from hattori.errors import ConfigError
@@ -11,9 +15,30 @@ from hattori.returns import (
     return_annotation_arms,
     without_metadata,
 )
-from hattori.utils import is_async_callable
+from hattori.utils import close_unawaited, is_async_callable
 
-__all__ = ["BasePermission", "validate_permissions"]
+__all__ = ["Allow", "BasePermission", "validate_permissions"]
+
+
+@dataclass(frozen=True, slots=True)
+class Allow:
+    """Pass a permission and scope the authorized operation to a context.
+
+    Supply a fresh, unentered context manager for each request. Async operations
+    also accept async context managers.
+    """
+
+    context_manager: AbstractContextManager[Any] | AbstractAsyncContextManager[Any]
+
+    def __post_init__(self) -> None:
+        if not isinstance(
+            self.context_manager, (AbstractContextManager, AbstractAsyncContextManager)
+        ):
+            close_unawaited(self.context_manager)
+            raise ConfigError("Allow requires a context manager instance.")
+
+
+type _Verdict = bool | Allow | APIReturn | HttpResponseBase | None
 
 
 class BasePermission(ABC):
@@ -39,19 +64,18 @@ class BasePermission(ABC):
     ``check`` may return:
 
     * ``True`` — the check passes, move on.
+    * ``Allow(context_manager)`` — pass and enter the context after all checks
+      pass. Contexts surround input validation, the view and response rendering,
+      and exit in reverse order, including on exceptions.
     * ``False``/``None`` — denied; the framework returns a ``403`` using this
       permission's :attr:`message`. The OpenAPI spec documents that ``403`` on
       every operation the permission guards, unless ``check``'s return
       annotation rules a falsy result out (as ``Literal[True] | NotAdmin`` does
       below).
-    * anything else — a :class:`~hattori.errors.ConfigError`. A result that is
-      only truthy is not a pass: a method ``check`` forgot to call and a
-      ``(False, "reason")`` tuple are truthy too. Spell a truthiness test out
-      with ``bool(...)``.
-    * an :class:`~hattori.APIReturn` instance (e.g. a typed ``Forbidden(...)``) —
-      short-circuits to that response. Declaring such variants in ``check``'s
-      return annotation documents them on every operation's OpenAPI spec, exactly
-      like auth-return types::
+    * an ``HttpResponse`` or :class:`~hattori.APIReturn` instance — short-circuits
+      to that response. Declaring ``APIReturn`` variants in ``check``'s return
+      annotation documents them on every operation's OpenAPI spec, exactly like
+      auth-return types::
 
         class NotAdmin(Forbidden[Literal[Error.NOT_ADMIN]]):
             message = "Admin role required"
@@ -61,6 +85,10 @@ class BasePermission(ABC):
                 if is_admin(request.auth, household_id):
                     return True
                 return NotAdmin()
+
+    Anything else raises :class:`~hattori.errors.ConfigError`. A method
+    ``check`` forgot to call and a ``(False, "reason")`` tuple are truthy too.
+    Spell a truthiness test out with ``bool(...)``.
 
     ``check`` only receives the path parameters it names. Declare exactly the ones
     you need (``check(self, request, household_id)``); add ``**kwargs`` to receive
@@ -107,8 +135,8 @@ class BasePermission(ABC):
     # accepting any override, which is exactly the contract here: the framework
     # calls `check` with `request` plus whichever path params it declares.
     @abstractmethod
-    def check(self, *args: Any, **kwargs: Any) -> bool | APIReturn | None:
-        """Return ``True`` to pass, ``False``/``None`` for a ``403``, or an ``APIReturn``.
+    def check(self, *args: Any, **kwargs: Any) -> _Verdict | Awaitable[_Verdict]:
+        """Return ``True`` or ``Allow`` to pass, ``False``/``None`` for a ``403``, or a response.
 
         Implementations take ``(self, request)`` plus any subset of the route's
         path parameters — see the class docstring for the full contract.
@@ -137,9 +165,8 @@ def _can_return_falsy(arms: tuple[Any, ...] | None) -> bool:
 
     ``False`` or ``None`` is answered with the framework's own ``403``, so this
     answers "is that 403 *impossible*": anything it can't prove truthy counts.
-    Only two kinds of arm are provably safe — an ``APIReturn``, which
-    short-circuits before the result is read as a verdict, and a ``Literal`` of
-    truthy values.
+    An ``Allow``, an ``APIReturn`` and a ``Literal`` of truthy values all rule
+    out a falsy result.
     """
     if arms is None:
         return True
@@ -150,8 +177,8 @@ def _can_return_falsy(arms: tuple[Any, ...] | None) -> bool:
             if not all(get_args(arm)):
                 return True
             continue
-        api_return = origin or arm
-        if not (isinstance(api_return, type) and issubclass(api_return, APIReturn)):
+        cls = origin or arm
+        if not (isinstance(cls, type) and issubclass(cls, (Allow, APIReturn))):
             return True
     return False
 

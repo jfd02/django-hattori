@@ -1,7 +1,16 @@
 import collections.abc
 import inspect
 from collections import Counter
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import AsyncIterator, Callable, Generator, Iterator
+from contextlib import (
+    AbstractAsyncContextManager,
+    AbstractContextManager,
+    AsyncExitStack,
+    ExitStack,
+    asynccontextmanager,
+    contextmanager,
+    nullcontext,
+)
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import (
@@ -55,7 +64,7 @@ from hattori.security.base import (
     auth_challenges,
     declared_auth_responses,
 )
-from hattori.security.permissions import BasePermission, validate_permissions
+from hattori.security.permissions import Allow, BasePermission, validate_permissions
 from hattori.signature import ViewSignature
 from hattori.streaming import StreamFormat, _serialize_item
 from hattori.utils import await_result, close_unawaited, is_async_callable
@@ -174,20 +183,49 @@ def _call_permission(
 
 def _permission_outcome(
     permission: BasePermission, result: Any
-) -> _CheckFailure | None:
+) -> _CheckFailure | Allow | None:
     """A permission passes, answers the request itself, or refuses it."""
     owner = f"{type(permission).__name__}.check"
     _reject_unrun_result(result, owner)
     if result is True:
         return None
-    if isinstance(result, (APIReturn, HttpResponseBase)):
+    if isinstance(result, (Allow, APIReturn, HttpResponseBase)):
         return result
     if result is False or result is None:
         return _Refused(permission)
     raise ConfigError(
         f"{owner} returned {type(result).__name__}, which neither allows nor "
-        f"refuses the request: return True, False or None, or a response."
+        f"refuses the request: return True, Allow(context_manager), False, None, or a response."
     )
+
+
+@contextmanager
+def _permission_contexts(grants: list[Allow]) -> Iterator[None]:
+    with ExitStack() as stack:
+        for grant in grants:
+            manager = grant.context_manager
+            if not isinstance(manager, AbstractContextManager):
+                raise ConfigError("An async permission context requires an async view.")
+            stack.enter_context(manager)
+        yield
+        return
+    # A suppressed exception would leave the operation without a response.
+    raise ConfigError("Permission contexts must not suppress exceptions.")
+
+
+@asynccontextmanager
+async def _async_permission_contexts(grants: list[Allow]) -> AsyncIterator[None]:
+    async with AsyncExitStack() as stack:
+        for grant in grants:
+            manager = grant.context_manager
+            if isinstance(manager, AbstractAsyncContextManager):
+                await stack.enter_async_context(manager)
+            else:
+                # Keep ContextVar tokens in the same task as the view.
+                stack.enter_context(manager)
+        yield
+        return
+    raise ConfigError("Permission contexts must not suppress exceptions.")
 
 
 class _ParsedAnnotation:
@@ -504,18 +542,26 @@ class Guard:
     def refuse(
         self, request: HttpRequest, path_params: dict[str, Any]
     ) -> HttpResponseBase | None:
-        """Run the checks in front of a view that is not an operation.
+        """Check access alone. Use authorize to keep contexts open around a view."""
+        with self.authorize(request, path_params) as denied:
+            return denied
 
-        The response the request is refused with, or ``None`` if it may go on.
-        """
+    @contextmanager
+    def authorize(
+        self, request: HttpRequest, path_params: dict[str, Any]
+    ) -> Iterator[HttpResponseBase | None]:
+        """Yield a refusal, or keep the permission contexts open for the caller."""
         try:
-            response = self._run_checks(
+            outcome = self._run_checks(
                 request, self.api.create_temporal_response(request), path_params
             )
         except Exception as exc:
-            # A check whose result was rejected.
-            response = self._escaped_exception(request, exc)
-        return self._with_auth_challenge(response) if response is not None else None
+            outcome = self._escaped_exception(request, exc)
+        if isinstance(outcome, HttpResponseBase):
+            yield self._with_auth_challenge(outcome)
+            return
+        with _permission_contexts(outcome):
+            yield None
 
     def _with_auth_challenge(self, response: HttpResponseBase) -> HttpResponseBase:
         if (
@@ -528,7 +574,7 @@ class Guard:
 
     def _checks(
         self, request: HttpRequest, path_params: dict[str, Any]
-    ) -> Generator[_CheckCall, Any, _CheckFailure | None]:
+    ) -> Generator[_CheckCall, Any, _CheckFailure | list[Allow]]:
         """Yield each callback to the execution shell and receive its resolved result."""
         if self.csrf_exempt:
             request._hattori_csrf_exempt = True  # type: ignore
@@ -545,13 +591,16 @@ class Guard:
             else:
                 return _Refused()
 
+        grants: list[Allow] = []
         for permission in self.permission_callbacks:
             call = partial(_call_permission, permission, request, path_params)
             result = yield call, permission.is_async
             outcome = _permission_outcome(permission, result)
-            if outcome is not None:
+            if isinstance(outcome, Allow):
+                grants.append(outcome)
+            elif outcome is not None:
                 return outcome
-        return None  # noqa: B901 - the caller reads the final verdict
+        return grants  # noqa: B901 - the caller reads the final verdict
 
     def _auth_outcome(
         self, callback: Callable[..., Any], result: Any
@@ -578,14 +627,14 @@ class Guard:
         request: HttpRequest,
         temporal_response: HttpResponse,
         path_params: dict[str, Any],
-    ) -> HttpResponseBase | None:
+    ) -> HttpResponseBase | list[Allow]:
         checks = self._checks(request, path_params)
         result = None
         while True:
             try:
                 call, _ = checks.send(result)
             except StopIteration as done:
-                failure = done.value
+                outcome = done.value
                 break
             try:
                 result = call()
@@ -593,9 +642,9 @@ class Guard:
                     result = async_to_sync(await_result)(result)
             except Exception as exc:
                 return self._on_exception(request, exc)
-        if failure is None:
-            return None
-        return self._answer_check(request, failure, temporal_response)
+        if isinstance(outcome, list):
+            return outcome
+        return self._answer_check(request, outcome, temporal_response)
 
     def _answer_check(
         self,
@@ -913,14 +962,15 @@ class Operation(Guard):
 
     def run(self, request: HttpRequest, **kw: Any) -> HttpResponseBase:
         temporal_response = self.api.create_temporal_response(request)
-        error = self._run_checks(request, temporal_response, kw)
-        if error is not None:
-            return error
+        outcome = self._run_checks(request, temporal_response, kw)
+        if isinstance(outcome, HttpResponseBase):
+            return outcome
         try:
-            result = self._call_view(request, kw, temporal_response)
-            return self._render_result(
-                request, result, temporal_response, self._stream_response
-            )
+            with _permission_contexts(outcome) if outcome else nullcontext():
+                result = self._call_view(request, kw, temporal_response)
+                return self._render_result(
+                    request, result, temporal_response, self._stream_response
+                )
         except Exception as e:
             self._add_wraps_hint(e)
             return self._on_exception(request, e)
@@ -1055,20 +1105,23 @@ class AsyncOperation(Operation):
 
     async def run(self, request: HttpRequest, **kw: Any) -> HttpResponseBase:  # type: ignore
         temporal_response = self.api.create_temporal_response(request)
-        error = await self._arun_checks(request, temporal_response, kw)
-        if error is not None:
-            return error
+        outcome = await self._arun_checks(request, temporal_response, kw)
+        if isinstance(outcome, HttpResponseBase):
+            return outcome
         try:
-            result = self._call_view(request, kw, temporal_response)
-            # A streaming view can be an async generator or a coroutine returning one.
-            if not self.stream_format or inspect.isawaitable(result):
-                result = await result
-            response = self._render_result(
-                request, result, temporal_response, self._async_stream_response
-            )
-            if isinstance(response, HttpResponseBase):
-                return response
-            return await response
+            async with (
+                _async_permission_contexts(outcome) if outcome else nullcontext()
+            ):
+                result = self._call_view(request, kw, temporal_response)
+                # A streaming view can be an async generator or a coroutine returning one.
+                if not self.stream_format or inspect.isawaitable(result):
+                    result = await result
+                response = self._render_result(
+                    request, result, temporal_response, self._async_stream_response
+                )
+                if isinstance(response, HttpResponseBase):
+                    return response
+                return await response
         except Exception as e:
             self._add_wraps_hint(e)
             return await self._aon_exception(request, e)
@@ -1110,14 +1163,14 @@ class AsyncOperation(Operation):
         request: HttpRequest,
         temporal_response: HttpResponse,
         path_params: dict[str, Any],
-    ) -> HttpResponseBase | None:
+    ) -> HttpResponseBase | list[Allow]:
         checks = self._checks(request, path_params)
         result = None
         while True:
             try:
                 call, is_async = checks.send(result)
             except StopIteration as done:
-                failure = done.value
+                outcome = done.value
                 break
             try:
                 if is_async:
@@ -1128,11 +1181,11 @@ class AsyncOperation(Operation):
                     result = await result
             except Exception as exc:
                 return await self._aon_exception(request, exc)
-        if failure is None:
-            return None
+        if isinstance(outcome, list):
+            return outcome
         # Both exception handlers and typed short-circuit renderers can use the ORM.
         return await sync_to_async(self._answer_check)(
-            request, failure, temporal_response
+            request, outcome, temporal_response
         )
 
 

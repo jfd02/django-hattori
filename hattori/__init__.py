@@ -66,7 +66,7 @@ from hattori.patch_dict import PatchDict, PatchName
 from hattori.responses import Accepted, APIReturn, Created, NoContent
 from hattori.router import Router
 from hattori.schema import Schema
-from hattori.security import BasePermission
+from hattori.security import Allow, BasePermission
 from hattori.streaming import JSONL, SSE
 from hattori.types import AuthedRequest
 
@@ -92,6 +92,7 @@ __all__ = [
     "Router",
     "P",
     "Schema",
+    "Allow",
     "BasePermission",
     "FilterSchema",
     "FilterLookup",
