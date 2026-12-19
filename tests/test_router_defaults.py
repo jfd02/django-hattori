@@ -69,14 +69,14 @@ def test_router_defaults(oparg, retdict, assertone, asserttwo):
 def test_custom_router_registration_hooks():
     class CustomRouter(Router):
         def api_operation(self, methods, path, **options):
-            assert options["include_in_schema"] is True
+            assert options["schema_visibility"] == "public"
             options["tags"] = ["custom"]
             return super().api_operation(methods, path, **options)
 
-        def add_api_operation(self, path, methods, view_func, **options):
+        def add_api_operation(self, path, methods, endpoint, **options):
             assert options["deprecated"] is None
             options["url_name"] = "custom_url"
-            return super().add_api_operation(path, methods, view_func, **options)
+            return super().add_api_operation(path, methods, endpoint, **options)
 
     router = CustomRouter()
     api = HattoriAPI(default_router=router)

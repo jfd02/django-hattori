@@ -378,7 +378,7 @@ def test_path_signature_warns_missing():
 
     match = (
         r"Field\(s\) \('a_path_param', 'another_path_param'\) are in "
-        r"the view path, but were not found in the view signature."
+        r"the route path, but were not found in the endpoint signature."
     )
     with pytest.warns(UserWarning, match=match):
 

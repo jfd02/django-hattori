@@ -6,6 +6,7 @@ from collections.abc import Callable
 from typing import (
     TYPE_CHECKING,
     Any,
+    Literal,
     TypeVar,
 )
 
@@ -15,7 +16,6 @@ from django.http.response import HttpResponseBase
 from django.urls import URLPattern, URLResolver, get_resolver, get_urlconf, reverse
 
 from hattori.constants import NOT_SET, NOT_SET_TYPE
-from hattori.decorators import DecoratorMode
 from hattori.errors import (
     ConfigError,
     ValidationError,
@@ -23,14 +23,18 @@ from hattori.errors import (
 )
 from hattori.exception_handlers import set_default_exc_handlers
 from hattori.openapi import get_schema
-from hattori.openapi.docs import DocsBase, Swagger
 from hattori.openapi.schema import OpenAPISchema, get_operation_id
 from hattori.openapi.urls import (
     get_openapi_urls,
     get_root_url,
     shared_namespace_error,
 )
-from hattori.operation import _OperationKwargs
+from hattori.operation import (
+    SchemaVisibility,
+    _check_response,
+    _is_html,
+    _OperationKwargs,
+)
 from hattori.renderers import BaseRenderer, JSONRenderer
 from hattori.router import (
     BoundRouter,
@@ -69,9 +73,6 @@ class HattoriAPI(_HTTPMethodDecorators):
         version: str = "1.0.0",
         description: str = "",
         openapi_url: str | None = "/openapi.json",
-        docs: DocsBase | None = None,
-        docs_url: str | None = "/docs",
-        docs_decorator: Callable[[TCallable], TCallable] | None = None,
         docs_auth: collections.abc.Sequence[Callable[..., Any]]
         | Callable[..., Any]
         | NOT_SET_TYPE
@@ -97,13 +98,10 @@ class HattoriAPI(_HTTPMethodDecorators):
             version: The API version.
             urls_namespace: The Django URL namespace for the API. If not provided, the namespace will be ``"api-" + self.version``.
                 APIs mounted in the same URLconf each need their own.
-            openapi_url: The relative URL to serve the openAPI spec.
-            openapi_extra: Additional attributes for the openAPI spec.
-            docs_url: The relative URL to serve the API docs.
-            docs_decorator: A decorator applied to the docs and openAPI spec views.
-            docs_auth: Authentication for the docs and the openAPI spec. Left
-                unset they are guarded like the API's own operations, by ``auth``
-                and ``permissions``; ``None`` makes them public.
+            openapi_url: The relative URL for the OpenAPI schema, or None to disable it.
+            openapi_extra: Additional attributes for the OpenAPI schema.
+            docs_auth: By default the schema inherits API-wide authentication and
+                permissions. Set this to replace both checks or to None for public access.
             servers: List of target hosts used in openAPI spec.
             auth (Callable[..., Any] | Sequence[Callable[..., Any]] | NOT_SET_TYPE | None): Authentication class
             renderer: Default response renderer
@@ -112,12 +110,11 @@ class HattoriAPI(_HTTPMethodDecorators):
         self.version = version
         self.description = description
         self.openapi_url = openapi_url
-        self.docs = docs or Swagger()
-        self.docs_url = docs_url
-        self.docs_decorator = docs_decorator
         self.servers = servers or []
         self.urls_namespace = urls_namespace or f"api-{self.version}"
         self.renderer = renderer or JSONRenderer()
+        if _is_html(self.renderer.media_type or ""):
+            raise ConfigError("Hattori does not support HTML renderers.")
         self._content_type = (
             f"{self.renderer.media_type}; charset={self.renderer.charset}"
         )
@@ -153,7 +150,7 @@ class HattoriAPI(_HTTPMethodDecorators):
 
         self._router_registrations: list[_RouterRegistration] = []
         self._bound_routers_cache: list[BoundRouter] | None = None
-        self._openapi_schema: OpenAPISchema | None = None
+        self._openapi_schemas: dict[bool, OpenAPISchema] = {}
         self._openapi_schema_lock = threading.Lock()
 
         self.default_router = default_router or Router()
@@ -171,17 +168,9 @@ class HattoriAPI(_HTTPMethodDecorators):
     def add_decorator(
         self,
         decorator: Callable[..., Any],
-        mode: DecoratorMode = "operation",
+        mode: Literal["operation"] = "operation",
     ) -> None:
-        """
-        Add a decorator to be applied to all operations in the entire API.
-
-        Args:
-            decorator: The decorator function to apply
-            mode: "operation" (default) applies after validation,
-                  "view" applies before validation
-        """
-        # Store decorator on default router - will be inherited by all routers during build
+        """Wrap each endpoint after access checks and input validation."""
         self.default_router.add_decorator(decorator, mode)
 
     def add_router(
@@ -193,6 +182,7 @@ class HattoriAPI(_HTTPMethodDecorators):
         permissions: Any = NOT_SET,
         tags: list[str] | None = None,
         url_name_prefix: str | None = None,
+        schema_visibility: SchemaVisibility = "public",
     ) -> None:
         """
         Add a router to this API.
@@ -204,6 +194,8 @@ class HattoriAPI(_HTTPMethodDecorators):
             permissions: Permissions override for this router
             tags: Tags for this router, replacing its own; nested routers
                 inherit them and add their own
+            schema_visibility: Limit this mount and its children to internal exports
+                with "internal", or omit them from all schemas with "hidden".
             url_name_prefix: Prefix for URL names (required when mounting same router multiple times)
         """
         # Prevent adding routers after URLs have been generated
@@ -221,6 +213,7 @@ class HattoriAPI(_HTTPMethodDecorators):
             permissions=permissions,
             tags=tags,
             url_name_prefix=url_name_prefix,
+            schema_visibility=schema_visibility,
         )
 
     @property
@@ -301,31 +294,27 @@ class HattoriAPI(_HTTPMethodDecorators):
     def _validate_unique_operation_ids(self, bound_routers: list[BoundRouter]) -> None:
         seen: dict[str, Callable[..., Any]] = {}
         for bound_router in bound_routers:
-            for path_view in bound_router.path_operations.values():
-                for operation in path_view.operations:
-                    if not operation.include_in_schema:
+            for route_ops in bound_router.path_operations.values():
+                for operation in route_ops.operations:
+                    if operation.schema_visibility == "hidden":
                         continue
                     for method in operation.methods:
                         op_id = get_operation_id(self, operation, bound_router, method)
                         if op_id in seen:
-                            first, view = seen[op_id], operation.view_func
+                            first, endpoint = seen[op_id], operation.endpoint
                             raise ConfigError(
                                 f'Duplicate operation_id "{op_id}" '
                                 f"(at {first.__module__}.{first.__name__} "
-                                f"and {view.__module__}.{view.__name__}). "
-                                "Pass an explicit operation_id= or rename the view."
+                                f"and {endpoint.__module__}.{endpoint.__name__}). "
+                                "Pass an explicit operation_id= or rename the endpoint."
                             )
-                        seen[op_id] = operation.view_func
+                        seen[op_id] = operation.endpoint
 
     def get_root_path(self, path_params: dict[str, Any]) -> str:
-        return self._own_url("api-root", path_params)
-
-    def _own_url(self, name: str, path_params: dict[str, Any]) -> str:
-        """The url of one of the API's own views, found by its namespace."""
         error = shared_namespace_error(self, get_resolver(get_urlconf()))
         if error:
             raise ConfigError(error)
-        return reverse(f"{self.urls_namespace}:{name}", kwargs=path_params)
+        return reverse(f"{self.urls_namespace}:api-root", kwargs=path_params)
 
     def create_response(
         self,
@@ -362,29 +351,37 @@ class HattoriAPI(_HTTPMethodDecorators):
         *,
         path_prefix: str | None = None,
         path_params: dict[str, Any] | None = None,
+        include_internal: bool = False,
     ) -> OpenAPISchema:
         """The OpenAPI document for this API.
 
-        It is built once, on first use, and shared by every later call:
-        treat the result as read-only.
+        Set include_internal=True for an export that also includes operations
+        marked schema_visibility="internal". Each document is cached separately.
+        Treat the returned schema as read-only.
         """
+        if not isinstance(include_internal, bool):
+            raise ConfigError("include_internal must be a boolean.")
         if path_prefix is None:
             path_prefix = self.get_root_path(path_params or {})
-        schema = self._openapi_schema
+        schema = self._openapi_schemas.get(include_internal)
         if schema is None or not schema.is_current():
             # Building takes long enough that requests arriving together
             # should wait for one build rather than each run their own.
             with self._openapi_schema_lock:
-                schema = self._openapi_schema
+                schema = self._openapi_schemas.get(include_internal)
                 if schema is None or not schema.is_current():
-                    schema = get_schema(api=self, path_prefix=path_prefix)
-                    self._openapi_schema = schema
+                    schema = get_schema(
+                        api=self,
+                        path_prefix=path_prefix,
+                        include_internal=include_internal,
+                    )
+                    self._openapi_schemas[include_internal] = schema
         return schema.with_path_prefix(path_prefix)
 
     def get_openapi_operation_id(
         self, operation: Operation, router: BoundRouter
     ) -> str:
-        name = operation.view_func.__name__
+        name = operation.endpoint.__name__
         prefix = re.sub(r"\{[^}]+\}", "", router.prefix or "")
         prefix = re.sub(r"/+", "/", prefix).strip("/")
         if prefix:
@@ -396,7 +393,7 @@ class HattoriAPI(_HTTPMethodDecorators):
         Get the default URL name to use for an operation if it wasn't
         explicitly provided.
         """
-        return operation.view_func.__name__
+        return operation.endpoint.__name__
 
     def add_exception_handler(
         self, exc_class: type[_E], handler: ExcHandler[_E]
@@ -437,6 +434,7 @@ class HattoriAPI(_HTTPMethodDecorators):
                     f"The exception handler for {type(exc).__name__} returned "
                     f"{type(response).__name__}, not a response."
                 ) from exc
+            _check_response(response)
             return response
         except Exception as unanswered:
             # Noted so that whoever catches this again on its way to Django can

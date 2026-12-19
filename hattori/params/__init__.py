@@ -23,7 +23,7 @@ __all__ = [
 
 
 if TYPE_CHECKING:
-    # A view receives the value T. The Ex spelling also accepts an options
+    # An endpoint receives the value T. The Ex spelling also accepts an options
     # expression as metadata, which type checkers allow on Annotated.
     T = TypeVar("T")
     Body = Annotated[T, models.Body()]

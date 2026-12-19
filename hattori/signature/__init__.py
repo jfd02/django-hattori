@@ -1,3 +1,3 @@
-from hattori.signature.details import ViewSignature
+from hattori.signature.details import OperationSignature
 
-__all__ = ["ViewSignature"]
+__all__ = ["OperationSignature"]

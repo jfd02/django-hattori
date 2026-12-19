@@ -33,7 +33,7 @@ from hattori.signature.utils import get_path_param_names, get_typed_signature
 from hattori.utils import is_optional_type
 
 __all__ = [
-    "ViewSignature",
+    "OperationSignature",
     "is_pydantic_model",
     "is_collection_type",
     "detect_collection_fields",
@@ -66,15 +66,15 @@ def _reads_by_alias(model: Any) -> bool:
     return by_alias
 
 
-class ViewSignature:
+class OperationSignature:
     response_arg: str | None = None
 
-    def __init__(self, path: str, view_func: Callable[..., Any]) -> None:
-        self.view_func = view_func
-        self.signature = get_typed_signature(self.view_func)
+    def __init__(self, path: str, endpoint: Callable[..., Any]) -> None:
+        self.endpoint = endpoint
+        self.signature = get_typed_signature(self.endpoint)
         self.path = path
         self.path_params_names = get_path_param_names(path)
-        self.docstring = inspect.cleandoc(view_func.__doc__ or "")
+        self.docstring = inspect.cleandoc(endpoint.__doc__ or "")
 
         self.params = []
         for name, arg in self.signature.parameters.items():
@@ -108,11 +108,11 @@ class ViewSignature:
             func_param = self._get_param_type(name, arg)
             self.params.append(func_param)
 
-        if hasattr(view_func, "_hattori_contribute_args"):
+        if hasattr(endpoint, "_hattori_contribute_args"):
             # _hattori_contribute_args is a special attribute
             # which allows developers to create custom function params
             # inside decorators or other functions
-            for p_name, p_type, p_source in view_func._hattori_contribute_args:
+            for p_name, p_type, p_source in endpoint._hattori_contribute_args:
                 self.params.append(
                     FuncParam(
                         p_name, _read_name(p_source, p_name), p_source, p_type, False
@@ -121,9 +121,9 @@ class ViewSignature:
 
         self.models: TModels = self._create_models()
 
-        self._validate_view_path_params()
+        self._validate_path_params()
 
-    def _validate_view_path_params(self) -> None:
+    def _validate_path_params(self) -> None:
         """verify all path params are present in the path model fields"""
         if self.path_params_names:
             path_model = next(
@@ -139,11 +139,11 @@ class ViewSignature:
             if missing:
                 warnings.warn_explicit(
                     UserWarning(
-                        f"Field(s) {missing} are in the view path, but were not found in the view signature."
+                        f"Field(s) {missing} are in the route path, but were not found in the endpoint signature."
                     ),
                     category=None,
-                    filename=inspect.getfile(self.view_func),
-                    lineno=inspect.getsourcelines(self.view_func)[1],
+                    filename=inspect.getfile(self.endpoint),
+                    lineno=inspect.getsourcelines(self.endpoint)[1],
                     source=None,
                 )
 

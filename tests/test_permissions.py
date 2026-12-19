@@ -2,8 +2,8 @@
 
 Permissions run *after* authentication (so ``request.auth`` is populated), with
 AND semantics, and each ``check`` receives the route's path parameters. ``True``
-passes, ``False`` or ``None`` is a ``403``, an ``APIReturn`` short-circuits to
-that typed response, and anything else is a ``ConfigError``.
+or ``Allow`` passes, ``False`` or ``None`` is a ``403``, and a response short-circuits
+the checks. Other results raise ``ConfigError``.
 """
 
 import asyncio
@@ -261,7 +261,7 @@ def test_check_returning_a_response_answers_with_it():
 
     class Gate(BasePermission):
         def check(self, request):
-            return HttpResponseForbidden("go away")
+            return HttpResponseForbidden("go away", content_type="text/plain")
 
     @api.get("/sync", permissions=[Gate()])
     def sync_view(request) -> Out:
@@ -281,7 +281,7 @@ async def test_check_returning_a_response_answers_with_it_on_async_view():
 
     class Gate(BasePermission):
         def check(self, request):
-            return HttpResponseForbidden("go away")
+            return HttpResponseForbidden("go away", content_type="text/plain")
 
     @api.get("/async", permissions=[Gate()])
     async def async_view(request) -> Out:

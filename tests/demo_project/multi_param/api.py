@@ -1,4 +1,4 @@
-"""Test App to use with Swagger UI and in unit tests"""
+"""Example API for testing multiple parameters."""
 
 from pydantic import ConfigDict
 

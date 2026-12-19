@@ -4,61 +4,22 @@ import pytest
 from django.core.exceptions import PermissionDenied
 
 from hattori import HattoriAPI, Router
-from hattori.decorators import decorate_view
 from hattori.testing import TestAsyncClient, TestClient
 
 
-def some_decorator(view_func):
-    @wraps(view_func)
-    def wrapper(request, *args, **kwargs):
-        response = view_func(request, *args)
-        response["X-Decorator"] = "some_decorator"
-        return response
-
-    return wrapper
-
-
-def test_decorator_before():
-    api = HattoriAPI()
-
-    @decorate_view(some_decorator)
-    @api.get("/before")
-    def dec_before(request) -> int:
-        return 1
-
-    client = TestClient(api)
-    response = client.get("/before")
-    assert response.status_code == 200
-    assert response["X-Decorator"] == "some_decorator"
-
-
-def test_decorator_after():
-    api = HattoriAPI()
-
-    @api.get("/after")
-    @decorate_view(some_decorator)
-    def dec_after(request) -> int:
-        return 1
-
-    client = TestClient(api)
-    response = client.get("/after")
-    assert response.status_code == 200
-    assert response["X-Decorator"] == "some_decorator"
-
-
-def denies(view_func):
-    @wraps(view_func)
+def denies(endpoint):
+    @wraps(endpoint)
     def wrapper(request, *args, **kwargs):
         raise PermissionDenied("rate limited")
 
     return wrapper
 
 
-def test_exception_raised_by_a_view_decorator_is_answered_by_the_api():
+def test_exception_raised_by_an_operation_decorator_is_answered_by_the_api():
     api = HattoriAPI()
 
     @api.get("/limited")
-    @decorate_view(denies)
+    @denies
     def limited(request) -> int:
         return 1
 
@@ -68,10 +29,10 @@ def test_exception_raised_by_a_view_decorator_is_answered_by_the_api():
     assert response.json() == {"detail": "Forbidden"}
 
 
-def test_exception_raised_by_a_router_view_decorator_is_answered_by_the_api():
+def test_exception_raised_by_a_router_operation_decorator_is_answered_by_the_api():
     api = HattoriAPI()
     router = Router()
-    router.add_decorator(denies, mode="view")
+    router.add_decorator(denies)
 
     @router.get("/limited")
     def limited(request) -> int:
@@ -83,18 +44,18 @@ def test_exception_raised_by_a_router_view_decorator_is_answered_by_the_api():
 
 
 @pytest.mark.asyncio
-async def test_exception_raised_by_an_async_view_decorator_is_answered_by_the_api():
+async def test_exception_raised_by_an_async_operation_decorator_is_answered_by_the_api():
     api = HattoriAPI()
 
-    def denies_async(view_func):
-        @wraps(view_func)
+    def denies_async(endpoint):
+        @wraps(endpoint)
         async def wrapper(request, *args, **kwargs):
             raise PermissionDenied
 
         return wrapper
 
     @api.get("/limited")
-    @decorate_view(denies_async)
+    @denies_async
     async def limited(request) -> int:
         return 1
 
@@ -103,14 +64,14 @@ async def test_exception_raised_by_an_async_view_decorator_is_answered_by_the_ap
     assert response.status_code == 403
 
 
-def test_view_decorator_exception_reaches_a_registered_handler():
+def test_operation_decorator_exception_reaches_a_registered_handler():
     api = HattoriAPI()
 
     class RateLimited(Exception):
         pass
 
-    def limits(view_func):
-        @wraps(view_func)
+    def limits(endpoint):
+        @wraps(endpoint)
         def wrapper(request, *args, **kwargs):
             raise RateLimited
 
@@ -121,7 +82,7 @@ def test_view_decorator_exception_reaches_a_registered_handler():
         return api.create_response(request, {"slow": "down"}, status=429)
 
     @api.get("/limited")
-    @decorate_view(limits)
+    @limits
     def limited(request) -> int:
         return 1
 
@@ -139,10 +100,34 @@ def test_exception_no_handler_answers_is_offered_to_the_handlers_once(settings):
         raise exc
 
     @api.get("/broken")
-    @decorate_view(some_decorator)
     def broken(request) -> int:
         raise ValueError("boom")
 
     with pytest.raises(ValueError, match="boom"):
         TestClient(api).get("/broken")
     assert len(offered) == 1
+
+
+def test_operation_decorator_only_receives_authorized_validated_arguments():
+    api = HattoriAPI(auth=lambda request: request.GET.get("key"))
+    received = []
+
+    def record(endpoint):
+        @wraps(endpoint)
+        def wrapper(request, **kwargs):
+            received.append((request.auth, kwargs))
+            return endpoint(request, **kwargs)
+
+        return wrapper
+
+    api.add_decorator(record)
+
+    @api.get("/items/{item_id}")
+    def item(request, item_id: int) -> int:
+        return item_id
+
+    client = TestClient(api)
+    assert client.get("/items/4").status_code == 401
+    assert client.get("/items/invalid?key=k").status_code == 422
+    assert client.get("/items/4?key=k").json() == 4
+    assert received == [("k", {"item_id": 4})]

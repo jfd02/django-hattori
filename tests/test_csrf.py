@@ -1,5 +1,3 @@
-import re
-
 from django.conf import settings
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt, ensure_csrf_cookie
@@ -173,18 +171,6 @@ def test_csrf_cookies_can_be_obtained():
     assert len(response.cookies["csrftoken"].value) > 0
 
 
-def test_docs():
-    "Testing that docs are initializing csrf headers correctly"
-
-    api = HattoriAPI(auth=AnyCookieAuth())
-
-    client = TestClient(api)
-    resp = client.get("/docs")
-    assert resp.status_code == 200
-    csrf_token = re.findall(r'data-csrf-token="(.*?)"', resp.content.decode("utf8"))[0]
-    assert len(csrf_token) > 0
-
-
 def test_no_auth_csrf_exempt():
     """Test that APIs without authentication are CSRF exempt by default"""
     from django.middleware.csrf import CsrfViewMiddleware
@@ -226,7 +212,7 @@ def test_no_auth_csrf_exempt():
     )
 
 
-def test_docs_cookie_auth():
+def test_schema_cookie_and_header_auth():
     class CookieAuth(APIKeyCookie):
         def authenticate(self, request, key):
             return key == "test"
@@ -237,14 +223,12 @@ def test_docs_cookie_auth():
 
     api = HattoriAPI(auth=CookieAuth())
     client = TestClient(api)
-    assert client.get("/docs").status_code == 401
-    resp = client.get("/docs", COOKIES={"key": "test"})
-    csrf_token = re.findall(r'data-csrf-token="(.*?)"', resp.content.decode("utf8"))[0]
-    assert len(csrf_token) > 0
+    assert client.get("/openapi.json").status_code == 401
+    resp = client.get("/openapi.json", COOKIES={"key": "test"})
+    assert resp.status_code == 200
 
     api = HattoriAPI(auth=HeaderAuth())
     client = TestClient(api)
-    assert client.get("/docs").status_code == 401
-    resp = client.get("/docs", headers={"key": "test"})
-    csrf_token = re.findall(r'data-csrf-token="(.*?)"', resp.content.decode("utf8"))[0]
-    assert len(csrf_token) == 0
+    assert client.get("/openapi.json").status_code == 401
+    resp = client.get("/openapi.json", headers={"key": "test"})
+    assert resp.status_code == 200

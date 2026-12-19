@@ -81,7 +81,7 @@ def _unwrap_annotated(item: Any) -> tuple[Any, str | None]:
 
 
 class PatchDict[T](dict[str, Any]):
-    """Validate supplied fields of T and pass them to the view as a dict."""
+    """Validate supplied fields of T and pass them to the endpoint as a dict."""
 
     def __class_getitem__(cls, item: Any) -> Any:
         schema_cls, name = _unwrap_annotated(item)

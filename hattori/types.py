@@ -33,10 +33,10 @@ class AuthedRequest(HttpRequest, Generic[AuthT]):
             def check(self, request: AuthedRequest[User], household_id: str) -> bool:
                 return is_admin(request.auth, household_id)
 
-    Annotation-only: the object a view actually receives is Django's own
+    Annotation-only: the object an endpoint actually receives is Django's own
     ``WSGIRequest``/``ASGIRequest``, never an instance of this class, so don't
     use it with ``isinstance``. Only operations with ``auth=`` set populate
-    ``auth`` — annotating an unauthenticated view with it claims an attribute
+    ``auth`` — annotating an unauthenticated endpoint with it claims an attribute
     that won't be there.
     """
 

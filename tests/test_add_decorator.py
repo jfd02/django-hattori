@@ -6,10 +6,6 @@ from hattori import HattoriAPI, Router, Schema
 from hattori.testing import TestClient
 
 
-class MessageResult(Schema):
-    message: str
-
-
 class MessageDecoratedResult(Schema):
     message: str
     operation_decorated: bool = False
@@ -43,18 +39,6 @@ def operation_decorator(func):
         if isinstance(result, dict):
             result["operation_decorated"] = True
         return result
-
-    return wrapper
-
-
-def view_decorator(func):
-    """Decorator that adds a header before validation (view level)"""
-
-    @wraps(func)
-    def wrapper(request, *args, **kwargs):
-        response = func(request, *args, **kwargs)
-        response["X-View-Decorator"] = "applied"
-        return response
 
     return wrapper
 
@@ -93,27 +77,6 @@ def test_router_add_decorator_operation_mode():
     assert response.json() == {"message": "test", "operation_decorated": True}
 
 
-def test_router_add_decorator_view_mode():
-    """Test add_decorator on router with VIEW mode"""
-    api = HattoriAPI()
-    router = Router()
-
-    # Add decorator to router
-    router.add_decorator(view_decorator, mode="view")
-
-    @router.get("/test")
-    def endpoint(request) -> MessageResult:
-        return {"message": "test"}
-
-    api.add_router("/", router)
-    client = TestClient(api)
-
-    response = client.get("/test")
-    assert response.status_code == 200
-    assert response["X-View-Decorator"] == "applied"
-    assert response.json() == {"message": "test"}
-
-
 def test_api_add_decorator_operation_mode():
     """Test add_decorator on API with OPERATION mode"""
     api = HattoriAPI()
@@ -139,24 +102,6 @@ def test_api_add_decorator_operation_mode():
     response = client.get("/test2")
     assert response.status_code == 200
     assert response.json() == {"message": "test2", "operation_decorated": True}
-
-
-def test_api_add_decorator_view_mode():
-    """Test add_decorator on API with VIEW mode"""
-    api = HattoriAPI()
-
-    # Add decorator to entire API
-    api.add_decorator(view_decorator, mode="view")
-
-    @api.get("/test")
-    def endpoint(request) -> MessageResult:
-        return {"message": "test"}
-
-    client = TestClient(api)
-
-    response = client.get("/test")
-    assert response.status_code == 200
-    assert response["X-View-Decorator"] == "applied"
 
 
 def test_multiple_decorators():
@@ -250,28 +195,6 @@ def test_api_decorator_applies_to_new_routers():
     assert response.json() == {"message": "test", "operation_decorated": True}
 
 
-def test_mix_view_and_operation_decorators():
-    """Test mixing VIEW and OPERATION mode decorators"""
-    api = HattoriAPI()
-    router = Router()
-
-    # Add both types of decorators
-    router.add_decorator(view_decorator, mode="view")
-    router.add_decorator(operation_decorator, mode="operation")
-
-    @router.get("/test")
-    def endpoint(request) -> MessageDecoratedResult:
-        return {"message": "test"}
-
-    api.add_router("/", router)
-    client = TestClient(api)
-
-    response = client.get("/test")
-    assert response.status_code == 200
-    assert response["X-View-Decorator"] == "applied"
-    assert response.json() == {"message": "test", "operation_decorated": True}
-
-
 def test_decorator_with_path_params():
     """Test decorators work with path parameters"""
     api = HattoriAPI()
@@ -301,9 +224,10 @@ def test_decorator_with_path_params():
     assert response.json() == {"item_id": 123, "decorated": True}
 
 
-def test_invalid_decorator_mode():
+@pytest.mark.parametrize("mode", ["invalid", "view"])
+def test_invalid_decorator_mode(mode):
     """Test that invalid decorator mode raises ValueError"""
     router = Router()
 
     with pytest.raises(ValueError, match="Invalid decorator mode"):
-        router.add_decorator(operation_decorator, mode="invalid")  # type: ignore
+        router.add_decorator(operation_decorator, mode=mode)

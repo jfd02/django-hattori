@@ -475,7 +475,8 @@ class TestMultipleMethods:
 
 exc_api = HattoriAPI()
 exc_api.add_exception_handler(
-    ValueError, lambda request, exc: HttpResponse(str(exc), status=400)
+    ValueError,
+    lambda request, exc: HttpResponse(str(exc), content_type="text/plain", status=400),
 )
 
 

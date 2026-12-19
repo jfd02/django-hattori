@@ -10,11 +10,12 @@ These tests verify that:
 """
 
 import pytest
+from django.urls import path, reverse
 
 from hattori import HattoriAPI, Router, Schema
 from hattori.constants import NOT_SET
 from hattori.errors import ConfigError
-from hattori.operation import Operation, PathView
+from hattori.operation import Operation, PathOperations
 from hattori.security import APIKeyQuery
 from hattori.testing import TestClient
 
@@ -232,6 +233,26 @@ class TestNestedRouterMountIsolation:
         assert "one_list_items" in names
         assert "two_list_items" in names
 
+    def test_nested_prefixes_compose_when_parent_and_child_are_reused(self, settings):
+        api = HattoriAPI(urls_namespace="nested")
+        parent = Router()
+        child = Router()
+
+        @child.get("/items")
+        def list_items(request) -> list[int]:
+            return []
+
+        parent.add_router("/one", child, url_name_prefix="one")
+        parent.add_router("/two", child, url_name_prefix="two")
+        api.add_router("/v1", parent, url_name_prefix="v1")
+        api.add_router("/v2", parent, url_name_prefix="v2")
+        settings.ROOT_URLCONF = (path("api/", api.urls),)
+
+        for version in ("v1", "v2"):
+            for group in ("one", "two"):
+                name = f"nested:{version}_{group}_list_items"
+                assert reverse(name) == f"/api/{version}/{group}/items"
+
     def test_duplicate_url_names_raise_during_url_generation(self):
         api = HattoriAPI(urls_namespace="duplicate-names")
         router_one = Router()
@@ -321,7 +342,7 @@ class TestOperationClone:
         original = Operation(
             path="/test/{id}",
             methods=["GET", "POST"],
-            view_func=dummy_view,
+            endpoint=dummy_view,
             operation_id="test_op",
             summary="Test Summary",
             description="Test Description",
@@ -331,7 +352,7 @@ class TestOperationClone:
             exclude_unset=True,
             exclude_defaults=True,
             exclude_none=True,
-            include_in_schema=False,
+            schema_visibility="hidden",
             url_name="custom_url_name",
             openapi_extra={"x-custom": "value"},
         )
@@ -342,7 +363,7 @@ class TestOperationClone:
         assert cloned.path == original.path
         assert cloned.methods == original.methods
         assert cloned.methods is not original.methods  # Should be a copy
-        assert cloned.view_func is original.view_func  # Same callable reference
+        assert cloned.endpoint is original.endpoint  # Same callable reference
         assert cloned.operation_id == original.operation_id
         assert cloned.summary == original.summary
         assert cloned.description == original.description
@@ -353,7 +374,7 @@ class TestOperationClone:
         assert cloned.exclude_unset == original.exclude_unset
         assert cloned.exclude_defaults == original.exclude_defaults
         assert cloned.exclude_none == original.exclude_none
-        assert cloned.include_in_schema == original.include_in_schema
+        assert cloned.schema_visibility == original.schema_visibility
         assert cloned.url_name == original.url_name
         assert cloned.openapi_extra == original.openapi_extra
         assert cloned.openapi_extra is not original.openapi_extra  # Should be a copy
@@ -381,7 +402,7 @@ class TestOperationClone:
         original = Operation(
             path="/test",
             methods=["GET"],
-            view_func=dummy_view,
+            endpoint=dummy_view,
             auth=[auth_callback],
         )
 
@@ -394,9 +415,9 @@ class TestOperationClone:
         assert cloned.permission_callbacks == original.permission_callbacks
         assert cloned.permission_callbacks is not original.permission_callbacks
 
-    def test_pathview_clone(self):
-        """PathView.clone() should clone all contained operations."""
-        pv = PathView()
+    def test_path_operations_clone(self):
+        """PathOperations.clone() should clone all contained operations."""
+        pv = PathOperations()
 
         def view1(request) -> MethodResult:
             return {"method": "get"}
@@ -423,7 +444,7 @@ class TestOperationClone:
         """_find_operation should return the correct operation by HTTP method."""
         from django.test import RequestFactory
 
-        pv = PathView()
+        pv = PathOperations()
         factory = RequestFactory()
 
         def get_view(request) -> MethodResult:
@@ -446,11 +467,11 @@ class TestOperationClone:
         put_op = pv._find_operation(factory.put("/test"))
         assert put_op is None
 
-    def test_cloned_pathview_find_operation(self):
-        """Cloned PathView should have a working _method_map."""
+    def test_cloned_path_operations_find_operation(self):
+        """Cloned PathOperations should have a working _method_map."""
         from django.test import RequestFactory
 
-        pv = PathView()
+        pv = PathOperations()
         factory = RequestFactory()
 
         def get_view(request) -> MethodResult:
@@ -460,7 +481,7 @@ class TestOperationClone:
 
         cloned = pv.clone()
 
-        # Cloned PathView should find operations by method
+        # Cloned PathOperations should find operations by method
         get_op = cloned._find_operation(factory.get("/test"))
         assert get_op is not None
         assert "GET" in get_op.methods
@@ -487,7 +508,7 @@ class TestCloneCompleteness:
         op = Operation(
             path="/test",
             methods=["GET"],
-            view_func=dummy_view,
+            endpoint=dummy_view,
         )
 
         cloned = op.clone()
@@ -498,7 +519,7 @@ class TestCloneCompleteness:
             "is_async",
             "path",
             "methods",
-            "view_func",
+            "endpoint",
             "csrf_exempt",
             "auth_param",
             "auth_callbacks",
@@ -513,7 +534,7 @@ class TestCloneCompleteness:
             "description",
             "tags",
             "deprecated",
-            "include_in_schema",
+            "schema_visibility",
             "openapi_extra",
             "by_alias",
             "exclude_unset",
@@ -546,7 +567,7 @@ class TestCloneCompleteness:
         op = Operation(
             path="/test/{id}",
             methods=["GET", "POST"],
-            view_func=dummy_view,
+            endpoint=dummy_view,
             auth=lambda r: True,
             tags=["test"],
             summary="Test summary",
@@ -558,7 +579,7 @@ class TestCloneCompleteness:
             exclude_defaults=True,
             exclude_none=True,
             url_name="test_url",
-            include_in_schema=True,
+            schema_visibility="public",
             openapi_extra={"x-custom": "value"},
         )
 
@@ -573,7 +594,7 @@ class TestCloneCompleteness:
             "is_async",
             "path",
             "methods",
-            "view_func",
+            "endpoint",
             "api",
             # Auth/security
             "csrf_exempt",
@@ -601,7 +622,7 @@ class TestCloneCompleteness:
             "description",
             "tags",
             "deprecated",
-            "include_in_schema",
+            "schema_visibility",
             "openapi_extra",
             "url_name",
             # Response serialization options
@@ -613,7 +634,6 @@ class TestCloneCompleteness:
 
         # Attributes that are intentionally not cloned (internal/runtime state)
         EXCLUDED_ATTRIBUTES = {
-            "_run_decorators",  # Re-applied during clone, not copied
             "_applied_decorators",  # Router-level decorator tracking
         }
 
@@ -777,34 +797,6 @@ class TestBuildRoutersEdgeCases:
 class TestApplyDecoratorsToOperations:
     """Test _apply_decorators_to_operations method."""
 
-    def test_apply_decorators_view_mode(self):
-        """Test applying decorators in view mode."""
-        router = Router()
-
-        calls = []
-
-        def view_decorator(func):
-            def wrapper(*args, **kwargs):
-                calls.append("view")
-                return func(*args, **kwargs)
-
-            return wrapper
-
-        @router.get("/test")
-        def test_op(request) -> OkResult:
-            return {"ok": True}
-
-        router.add_decorator(view_decorator, mode="view")
-
-        # Force decorator application
-        router._apply_decorators_to_operations()
-
-        # Check decorator was applied
-        for path_view in router.path_operations.values():
-            for op in path_view.operations:
-                assert hasattr(op, "_applied_decorators")
-                assert len(op._applied_decorators) == 1
-
     def test_apply_decorators_operation_mode(self):
         """Test applying decorators in operation mode."""
         router = Router()
@@ -828,8 +820,8 @@ class TestApplyDecoratorsToOperations:
         router._apply_decorators_to_operations()
 
         # Check decorator was applied
-        for path_view in router.path_operations.values():
-            for op in path_view.operations:
+        for route_ops in router.path_operations.values():
+            for op in route_ops.operations:
                 assert hasattr(op, "_applied_decorators")
                 assert len(op._applied_decorators) == 1
 
@@ -850,15 +842,15 @@ class TestApplyDecoratorsToOperations:
         def test_op(request) -> OkResult:
             return {"ok": True}
 
-        router.add_decorator(decorator, mode="view")
+        router.add_decorator(decorator)
 
         # Apply twice - should be idempotent
         router._apply_decorators_to_operations()
         router._apply_decorators_to_operations()
 
         # Check decorator was only applied once
-        for path_view in router.path_operations.values():
-            for op in path_view.operations:
+        for route_ops in router.path_operations.values():
+            for op in route_ops.operations:
                 assert len(op._applied_decorators) == 1
 
 
@@ -890,44 +882,3 @@ class TestBoundRouterOperationModeDecorator:
         response = client.get("/test")
         assert response.status_code == 200
         assert "operation" in calls
-
-
-class TestDecorateViewMultipleCalls:
-    """Test decorate_view called multiple times."""
-
-    def test_decorate_view_multiple_decorators(self):
-        """Test applying multiple view decorators to same operation."""
-        from hattori.decorators import decorate_view
-
-        router = Router()
-        calls = []
-
-        def decorator1(func):
-            def wrapper(*args, **kwargs):
-                calls.append("deco1")
-                return func(*args, **kwargs)
-
-            return wrapper
-
-        def decorator2(func):
-            def wrapper(*args, **kwargs):
-                calls.append("deco2")
-                return func(*args, **kwargs)
-
-            return wrapper
-
-        @router.get("/test")
-        @decorate_view(decorator1)
-        @decorate_view(decorator2)
-        def test_op(request) -> OkResult:
-            return {"ok": True}
-
-        api = HattoriAPI(urls_namespace="multi-decorate-view-test")
-        api.add_router("", router)
-
-        client = TestClient(api)
-        response = client.get("/test")
-        assert response.status_code == 200
-        # Both decorators should be called
-        assert "deco1" in calls
-        assert "deco2" in calls

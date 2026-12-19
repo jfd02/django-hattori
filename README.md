@@ -9,8 +9,8 @@
 **Key features:**
 
   - **Easy**: Designed to be easy to use and intuitive.
-  - **Fast to code**: Type hints and automatic docs lets you focus only on business logic.
-  - **Standards-based**: Based on the open standards for APIs: **OpenAPI** (previously known as Swagger) and **JSON Schema**.
+  - **Fast to code** — Hattori generates the API schema from your type hints.
+  - **Standards-based** — Hattori supports **OpenAPI** and **JSON Schema**.
   - **Django friendly**: good integration with the Django core and ORM.
 
 ---
@@ -182,7 +182,26 @@ The annotation is held to its word at runtime: returning a response it doesn't d
 - **Multiple responses** — `UserRegistered | UsernameTaken` union types map directly to OpenAPI response schemas
 - **Auth** — `401 Unauthorized` is auto-documented when `auth=` is set, unless the auth says it never declines, and `403 Forbidden` when a permission can deny the request
 - **422 errors** — validation error responses are added to the schema automatically
-- **Interactive docs** — visit `/api/docs` for Swagger UI with everything above
+- **OpenAPI schema** — fetch `/api/openapi.json` for the generated schema
+
+## Endpoints and responses
+
+An endpoint takes a request and validated arguments and returns data matching its return annotation. Hattori serializes the data as JSON by default. To set a header or cookie, declare a response parameter.
+
+```python
+from django.http import HttpResponse
+
+@api.get("/version")
+def version(request, response: HttpResponse) -> str:
+    response["Cache-Control"] = "no-store"
+    return api.version
+```
+
+For a raw response with a body, set its media type explicitly, for example `HttpResponse("ready", content_type="text/plain")`. Django defaults to `text/html` even for raw streams. Hattori rejects inline HTML, XHTML, template responses and deferred rendering. File attachments, JSONL, SSE and other non-HTML streams are supported.
+
+Apply a regular Python decorator below the route decorator, or use `router.add_decorator(fn)` or `api.add_decorator(fn)`. These decorators run after authentication, permission checks and input validation. They receive the endpoint's arguments and return its data. Use `functools.wraps` to preserve the signature and name.
+
+**Migration** — `@decorate_view` and `mode="view"` have been removed. Move access checks into auth or permissions. Put logic that needs the finished HTTP response in Django middleware. Schema extensions can read the endpoint callable from `operation.endpoint`. When registering an operation by keyword, use `endpoint=` in place of `view_func=`.
 
 ## Multi-variant auth errors
 
@@ -240,7 +259,7 @@ The default `401` is then left out of the spec for the operations it guards, and
 On a `401` response, Hattori advertises the operation's configured HTTP authentication
 schemes in `WWW-Authenticate`: `Bearer` for `HttpBearer`, and `Basic realm="api"` for
 `HttpBasicAuth`. This covers returned errors and exception handlers, sync and async
-operations, and authentication guarding the documentation. An explicit response header
+operations, and authentication guarding the OpenAPI schema. An explicit response header
 always wins. Other status codes are left alone.
 
 Override `www_authenticate` on your auth class to set a realm or use a custom scheme:
@@ -282,15 +301,56 @@ class IsHouseholdAdmin(BasePermission):
         return is_admin(request.auth, household_id)
 ```
 
-`check` returns `True` to allow the request, `False` or `None` to refuse it with a 403, or a response of its own to refuse it with: a typed error such as `Forbidden`, or an `HttpResponse`. Any other value raises a `ConfigError`: a result that is only truthy, such as a method the check forgot to call, is never read as a pass.
+`check` returns `True` or `Allow(context_manager)` to allow the request, `False` or `None` to refuse it with a 403, or a response of its own such as a typed `Forbidden` or an `HttpResponse`. Any other value raises a `ConfigError`, even if it's truthy.
 
-`AuthedRequest` is annotation-only: the object your view actually receives is Django's own `WSGIRequest`/`ASGIRequest`, so don't use it with `isinstance`. Only operations with `auth=` set populate `auth` — annotating an unauthenticated view with it claims an attribute that won't be there.
+`AuthedRequest` is annotation-only: the object your endpoint receives is Django's own `WSGIRequest`/`ASGIRequest`, so don't use it with `isinstance`. Only operations with `auth=` set populate `auth` — annotating an unauthenticated endpoint with it claims an attribute that won't be there.
 
-## Who can see the docs
+## Permission contexts
 
-`/api/docs` and `/api/openapi.json` are guarded like the API's own operations: pass `auth=` (or `permissions=`) to `HattoriAPI` and a request for the docs has to pass the same checks. An API with no API-wide auth has public docs.
+Return `Allow` with a fresh context manager to make the authorized household available to code called by the endpoint. For example, a service such as `tags_for_current_household()` can read `current_household.get()` without taking the request as an argument.
 
-`docs_auth=` guards them differently from the API:
+```python
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+from hattori import Allow, BasePermission
+
+current_household = ContextVar[str]("current_household")
+
+@contextmanager
+def household_context(household_id):
+    with current_household.set(household_id):
+        yield
+
+class HouseholdMember(BasePermission):
+    def check(self, request, household_id: str) -> Allow | NotHouseholdMember:
+        if not is_member(request.auth, household_id):
+            return NotHouseholdMember()
+        return Allow(household_context(household_id))
+
+@router.get("/households/{household_id}/tags", auth=USER_AUTH,
+            permissions=[HouseholdMember()])
+def list_tags(request, household_id: str) -> list[Tag]:
+    return tags_for_current_household()
+```
+
+Hattori waits for **every permission to pass** before entering any context. Keep setup inside the context manager so a later denial skips it. Contexts enter in permission order, cover input validation, the endpoint and response serialization, then exit in reverse order. If setup or the operation raises, the entered contexts unwind before Hattori handles the exception.
+
+Async endpoints accept async context managers and nonblocking sync ones. Both run in the endpoint's task. Sync endpoints require sync context managers.
+
+Keep setup lazy. In particular, `Allow(current_household.set(household_id))` would set the value during the check itself, before later permissions can deny the request. Use a context manager like `household_context` above.
+
+With Django's `ATOMIC_REQUESTS`, a returned typed error marks the request for rollback after the contexts exit. Cleanup can still use the database, and the rollback includes writes made during permission checks.
+
+Return data matching the endpoint's response type. Hattori serializes it while the permission context is active.
+
+**Streaming responses are incompatible with `Allow`.** Django consumes the body after the operation returns. Hattori raises `ConfigError` before calling a declared JSONL or SSE endpoint if any permission grants a context. It also rejects a directly returned `StreamingHttpResponse`. For streams, use a permission that returns `True` on success and scope any household-specific work inside the iterator.
+
+## OpenAPI schema
+
+Hattori serves the schema as JSON at `/openapi.json` relative to the API mount point. An API mounted at `/api/` exposes `/api/openapi.json`. Change the path with `openapi_url=` or set `openapi_url=None` to disable the endpoint. You can still call `api.get_openapi_schema()` in Python.
+
+By default, requests for the schema use the API-wide `auth` and `permissions` checks. Setting `docs_auth` replaces both checks for this endpoint. Use `docs_auth=None` to make the schema public.
 
 ```python
 from hattori.security import django_auth
@@ -299,7 +359,46 @@ api = HattoriAPI(auth=BearerAuth(), docs_auth=django_auth)  # logged-in users
 api = HattoriAPI(auth=BearerAuth(), docs_auth=None)         # everyone
 ```
 
-A browser can't attach a bearer token or an API-key header to a page load, so an API that authenticates by header needs one of these for Swagger UI to open. A key in the query string does work: the page passes its query string on when it fetches the schema. `docs_decorator=` still wraps both views, and runs before either check.
+If you used `docs_decorator=`, migrate its access checks to `docs_auth=` before upgrading. Hattori no longer accepts the decorator argument.
+
+**Upgrading from the built-in UI** — Hattori no longer registers `/docs` or needs a Django template engine. Remove imports of `Swagger` and `Redoc` and the `docs=` and `docs_url=` arguments, including `docs_url=None`. To keep an interactive UI, point a separate viewer at the schema endpoint.
+
+### Public and internal schemas
+
+Use `schema_visibility` on an operation, a `Router`, or an `add_router()` call to choose which documents describe an endpoint.
+
+| `schema_visibility` | HTTP schema and default export | Export with `include_internal=True` |
+| --- | --- | --- |
+| `"public"` (default) | Included | Included |
+| `"internal"` | Omitted | Included |
+| `"hidden"` | Omitted | Omitted |
+
+```python
+@router.get("/profile")
+def profile(request) -> Profile:
+    return current_profile(request)
+
+@router.delete("/profile", schema_visibility="internal")
+def delete_profile(request) -> None:
+    delete_current_profile(request)
+
+@router.post("/webhook", schema_visibility="hidden")
+def webhook(request, event: Event) -> None:
+    process_event(event)
+
+api.add_router("", router)
+api.add_router("/sync", sync_router, schema_visibility="internal")
+
+app_schema = api.get_openapi_schema(include_internal=True)
+```
+
+The most restrictive setting wins across an operation, its routers and their mounts. Use `Router(schema_visibility="internal")` to keep a whole group internal wherever it is mounted. Use a mount setting to restrict only that copy of a reused router. Hattori skips omitted operations before collecting request models, response models and authentication schemes.
+
+The HTTP endpoint always serves the default schema. Query parameters cannot select the internal export. For client generation, use the Python call above or run `python manage.py export_openapi_schema --include-internal`. When using Django’s `call_command()`, pass a boolean for `include_internal`. Strings such as `"false"` raise `CommandError`.
+
+**Visibility only affects documentation.** All routes remain callable and still need their own authentication and permissions. If you previously filtered by `operation.view_func.__name__`, move the visibility setting onto the operation or router and remove the name filter.
+
+**Migration** — Replace `include_in_schema=False` on routes, routers and mounts with `schema_visibility="hidden"`. Replace `include_in_schema="internal"` with `schema_visibility="internal"`. Omit `include_in_schema=True` to use the public default. Individual request parameters still use `include_in_schema=False` to omit them from both documents.
 
 ## More than one API
 
@@ -315,7 +414,11 @@ urlpatterns = [
 ]
 ```
 
-Two APIs that share a namespace fail Django's system check (`hattori.E001`), and their docs and schema raise `ConfigError` rather than describe each other.
+Two APIs that share a namespace fail Django's system check (`hattori.E001`), and schema generation raises `ConfigError` for both APIs.
+
+### URL names for nested routers
+
+When mounting the same router more than once, supply a distinct `url_name_prefix` for each mount. Hattori joins nested prefixes from the outermost router inward. For example, a parent prefix of `v1` and a child prefix of `orders` give the endpoint `list_items` the URL name `v1_orders_list_items`. Update any `reverse()` calls that previously used only the parent prefix. Explicit `url_name=` values stay unchanged and must be unique within the API.
 
 ## Naming a schema in the spec
 
@@ -513,7 +616,7 @@ Every error the API answers on your behalf is an `HttpError` too, so it takes th
 | A JSON body sent as anything but JSON | 415 |
 | The API's root URL | 404 |
 
-This holds wherever the exception is raised: the endpoint, its auth or permissions, or a view decorator around it. The Django exception is the `__cause__` of the `HttpError` your handler receives, and a handler registered for the Django exception itself takes precedence. A handler written as a plain function runs in a sync thread, so it can use the ORM even for an `async` endpoint; one written as `async def` is awaited, on the request's event loop where it has one. A handler has to return a response: one that returns anything else raises a `ConfigError`, so a handler that forgets its `return` can't turn a 401 or 403 into a request that goes through.
+This holds wherever the exception is raised: the endpoint, its auth or permissions, or an operation decorator around it. The Django exception is the `__cause__` of the `HttpError` your handler receives, and a handler registered for the Django exception itself takes precedence. A handler written as a plain function runs in a sync thread, so it can use the ORM even for an `async` endpoint; one written as `async def` is awaited, on the request's event loop where it has one. A handler has to return a response: one that returns anything else raises a `ConfigError`, so a handler that forgets its `return` can't turn a 401 or 403 into a request that goes through.
 
 A `GET` route also answers `HEAD`: the endpoint runs and the body is not sent. A streaming route is the exception. Every path answers `OPTIONS` with its `Allow` header, without running auth or the endpoint. Declare either operation yourself to replace that.
 
@@ -563,7 +666,7 @@ endpoints.
 
 It does not keep a forged request off the rest: an endpoint that takes a form,
 or no body, or a JSON body it can do without. That is what CSRF checks are for. Every
-hattori view is exempt from Django's CSRF middleware, because an API that
+Hattori endpoint is exempt from Django's CSRF middleware, because an API that
 authenticates by header gives a forged request nothing to ride on. Auth that
 reads a cookie does, so the cookie auth hattori ships checks the token itself:
 
@@ -750,7 +853,7 @@ search statistics for both the model properties and HTTP tests.
 pytest-django's temporary local HTTP server, including middleware and URL routing.
 It reads the served OpenAPI document and generates valid and invalid requests for JSON bodies,
 discriminated unions, path and query parameters, CSV and repeated arrays, forms,
-uploads, typed errors, and async views. Checks cover server errors, documented
+uploads, typed errors, and async endpoints. Checks cover server errors, documented
 statuses, content types, response schemas, valid-input acceptance, and invalid-input
 rejection. This suite is also included in `make test-openapi` and normal CI runs;
 it starts and stops its own server and needs no external database. Django's request

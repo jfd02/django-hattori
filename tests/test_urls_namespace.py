@@ -41,7 +41,7 @@ def schema_paths(client, url):
 
 @pytest.mark.parametrize(
     "url",
-    ["/api/openapi.json", "/internal/openapi.json", "/api/docs", "/internal/docs"],
+    ["/api/openapi.json", "/internal/openapi.json"],
 )
 def test_apis_sharing_a_namespace_do_not_describe_each_other(mount, url):
     client = mount(
@@ -92,7 +92,6 @@ def test_apis_with_their_own_namespace_describe_themselves(mount, kwargs):
 
     assert schema_paths(client, "/api/openapi.json") == ["/api/public"]
     assert schema_paths(client, "/internal/openapi.json") == ["/internal/internal"]
-    assert b'"/internal/openapi.json"' in client.get("/internal/docs").content
     assert namespace_errors() == []
 
 

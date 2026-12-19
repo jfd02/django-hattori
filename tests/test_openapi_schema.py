@@ -2,13 +2,12 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Annotated
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 from uuid import uuid4
 
 import pydantic
 import pytest
-from django.contrib.admin.views.decorators import staff_member_required
-from django.test import Client, override_settings
+from django.test import Client
 
 from hattori import (
     APIReturn,
@@ -251,22 +250,14 @@ def method_test_deprecated_example_examples(
 
 def test_schema_views(client: Client):
     assert client.get("/api/").status_code == 404
-    assert client.get("/api/docs").status_code == 200
     assert client.get("/api/openapi.json").status_code == 200
 
 
-def test_schema_views_no_INSTALLED_APPS(client: Client):
-    "Making sure that cdn and included js works fine"
-    from django.conf import settings
-
-    # removing hattori from settings:
-    INSTALLED_APPS = [i for i in settings.INSTALLED_APPS if i != "hattori"]
-
-    @override_settings(INSTALLED_APPS=INSTALLED_APPS)
-    def call_docs():
-        assert client.get("/api/docs").status_code == 200
-
-    call_docs()
+def test_schema_without_hattori_in_installed_apps(client: Client, settings):
+    settings.INSTALLED_APPS = [
+        app for app in settings.INSTALLED_APPS if app != "hattori"
+    ]
+    assert client.get("/api/openapi.json").json()["openapi"]
 
 
 @pytest.fixture(scope="session")
@@ -1002,19 +993,9 @@ def test_new_union_payload_type(schema):
 
 
 def test_get_openapi_urls():
-    api = HattoriAPI(openapi_url=None)
-    paths = get_openapi_urls(api)
-    assert len(paths) == 0
-
-    api = HattoriAPI(docs_url=None)
-    paths = get_openapi_urls(api)
-    assert len(paths) == 1
-
-    api = HattoriAPI(openapi_url="/path", docs_url="/path")
-    with pytest.raises(
-        AssertionError, match="Please use different urls for openapi_url and docs_url"
-    ):
-        get_openapi_urls(api)
+    assert get_openapi_urls(HattoriAPI(openapi_url=None)) == []
+    (pattern,) = get_openapi_urls(HattoriAPI())
+    assert pattern.name == "openapi-json"
 
 
 def test_unique_operation_ids():
@@ -1075,7 +1056,7 @@ def test_operation_left_out_of_the_schema_may_reuse_an_operation_id():
     def first(request) -> None:
         pass
 
-    @api.get("/2", operation_id="shared", include_in_schema=False)
+    @api.get("/2", operation_id="shared", schema_visibility="hidden")
     def second(request) -> None:
         pass
 
@@ -1184,22 +1165,6 @@ def test_operation_id_includes_router_prefix():
         "/api/users/": "users_list",
         "/api/orders/{id}/sub/{id}/items": "orders_sub_list",
     }
-
-
-def test_docs_decorator():
-    api = HattoriAPI(docs_decorator=staff_member_required)
-
-    paths = get_openapi_urls(api)
-    assert len(paths) == 2
-    for ptrn in paths:
-        request = Mock(user=Mock(is_staff=True))
-        result = ptrn.callback(request)
-        assert result.status_code == 200
-
-        request = Mock(user=Mock(is_staff=False))
-        request.build_absolute_uri = lambda: "http://example.com"
-        result = ptrn.callback(request)
-        assert result.status_code == 302
 
 
 class TestRenderer(JSONRenderer):

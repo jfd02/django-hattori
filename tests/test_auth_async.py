@@ -279,7 +279,7 @@ async def test_async_auth_returning_a_response_answers_with_it():
     reached = []
 
     async def refusing_auth(request):
-        return HttpResponseForbidden("go away")
+        return HttpResponseForbidden("go away", content_type="text/plain")
 
     api = HattoriAPI()
 
@@ -399,11 +399,11 @@ def test_auth_result_that_has_not_run_is_refused_on_sync_endpoint(auth, kind):
     assert reached == []
 
 
-def test_auth_result_that_has_not_run_does_not_open_the_docs():
+def test_auth_result_that_has_not_run_does_not_open_the_schema():
     api = HattoriAPI(auth=_generator)
 
     with pytest.raises(ConfigError, match="returned generator where a result"):
-        TestClient(api).get("/docs?key=secret")
+        TestClient(api).get("/openapi.json?key=secret")
 
 
 @pytest.mark.asyncio

@@ -1,4 +1,4 @@
-"""Parameter constructors for callers using them as typed view defaults."""
+"""Parameter constructors for callers using them as typed endpoint defaults."""
 
 from collections.abc import Callable
 from typing import Any

@@ -11,6 +11,7 @@ from pydantic_core import core_schema
 
 from hattori.compatibility.util import UNION_TYPES
 from hattori.errors import (
+    ConfigError,
     ErrorBody,
     error_body_by_alias,
     get_http_error_model,
@@ -125,8 +126,10 @@ class ResponseJsonSchema(HattoriGenerateJsonSchema):
         return False
 
 
-def get_schema(api: HattoriAPI, path_prefix: str = "") -> OpenAPISchema:
-    return OpenAPISchema(api, path_prefix)
+def get_schema(
+    api: HattoriAPI, path_prefix: str = "", *, include_internal: bool = False
+) -> OpenAPISchema:
+    return OpenAPISchema(api, path_prefix, include_internal=include_internal)
 
 
 def get_operation_id(
@@ -189,7 +192,12 @@ def _params_can_fail_validation(model: Any) -> bool:
 
 
 class OpenAPISchema(dict):
-    def __init__(self, api: HattoriAPI, path_prefix: str) -> None:
+    def __init__(
+        self, api: HattoriAPI, path_prefix: str, *, include_internal: bool = False
+    ) -> None:
+        if not isinstance(include_internal, bool):
+            raise ConfigError("include_internal must be a boolean.")
+        self.include_internal = include_internal
         self.api = api
         self.path_prefix = path_prefix
         self.schemas: dict[str, Any] = {}
@@ -225,8 +233,18 @@ class OpenAPISchema(dict):
         routes = []
         # Use bound routers to ensure operations have correct auth/tags
         for bound_router in self.api._get_bound_routers():
-            for path, path_view in bound_router.path_operations.items():
-                path_methods = self.methods(path_view.operations, bound_router)
+            for path, route_ops in bound_router.path_operations.items():
+                # Filter before schema extensions can collect models and security
+                # schemes for operations omitted from this document.
+                operations = [
+                    op
+                    for op in route_ops.operations
+                    if op.schema_visibility == "public"
+                    or (self.include_internal and op.schema_visibility == "internal")
+                ]
+                if not operations:
+                    continue
+                path_methods = self.methods(operations, bound_router)
                 if path_methods:
                     route = "/".join([i for i in (bound_router.prefix, path) if i])
                     routes.append((route, path_methods))
@@ -264,15 +282,15 @@ class OpenAPISchema(dict):
         schema["paths"] = schema._prefixed_paths()
         return schema
 
-    def methods(self, operations: list, bound_router: BoundRouter) -> dict[str, Any]:
-        result = {}
-        for op in operations:
-            if op.include_in_schema:
-                for method in op.methods:
-                    result[method.lower()] = self.operation_details(
-                        op, bound_router, method
-                    )
-        return result
+    def methods(
+        self, operations: list[Operation], bound_router: BoundRouter
+    ) -> dict[str, Any]:
+        """Describe the operations selected for this schema at one path."""
+        return {
+            method.lower(): self.operation_details(op, bound_router, method)
+            for op in operations
+            for method in op.methods
+        }
 
     def deep_dict_update(
         self, main_dict: dict[Any, Any], update_dict: dict[Any, Any]
@@ -310,7 +328,9 @@ class OpenAPISchema(dict):
             result["description"] = operation.description
 
         if operation.tags:
-            result["tags"] = operation.tags
+            # openapi_extra extends lists in place. Inherited tags can be shared
+            # by several operations and both schema exports.
+            result["tags"] = list(operation.tags)
 
         if operation.deprecated:
             result["deprecated"] = operation.deprecated

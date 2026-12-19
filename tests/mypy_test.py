@@ -1,5 +1,6 @@
 # The goal of this file is to test that mypy "likes" all the combinations of parametrization
 
+from contextlib import nullcontext
 from typing import Annotated, assert_type
 
 from django.http import HttpRequest, QueryDict
@@ -7,6 +8,7 @@ from django.http import HttpRequest, QueryDict
 from hattori import (
     JSONL,
     SSE,
+    Allow,
     AuthedRequest,
     BasePermission,
     Body,
@@ -70,6 +72,16 @@ class AccountAuth(HttpBearer):
 class IsNamedAlice(BasePermission):
     def check(self, request: AuthedRequest[Account]) -> bool:
         return request.auth.username == "alice"
+
+
+class WithAccount(BasePermission):
+    def check(self, request: AuthedRequest[Account]) -> Allow:
+        return Allow(nullcontext(request.auth))
+
+
+class WithAsyncAccount(BasePermission):
+    async def check(self, request: AuthedRequest[Account]) -> Allow:
+        return Allow(nullcontext(request.auth))
 
 
 @api.get("/authed", auth=AccountAuth(), permissions=[IsNamedAlice()])

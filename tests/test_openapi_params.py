@@ -75,7 +75,7 @@ def operation5(request) -> OpenApiExtraResult:
     return {"openapi_extra": True}
 
 
-@api.get("/not-included", include_in_schema=False)
+@api.get("/not-included", schema_visibility="hidden")
 def not_included(request) -> bool:
     return True
 

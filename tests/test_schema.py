@@ -81,9 +81,7 @@ def test_literal_parameterization_produces_clean_names():
 
 
 def test_json_schema_strips_null_defaults():
-    """`Schema.json_schema()` uses HattoriGenerateJsonSchema, which omits the
-    `default: null` that stock pydantic renders for optional fields (it breaks
-    swagger). The override is the whole reason this classmethod exists."""
+    """Hattori omits null defaults from the schema for optional fields."""
 
     class Profile(Schema):
         name: str

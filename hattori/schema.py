@@ -161,8 +161,7 @@ class HattoriGenerateJsonSchema(_SchemaNames):
         return sorted_schema
 
     def default_schema(self, schema: Any) -> JsonSchemaValue:
-        # Pydantic default renders null's and default_factory's, which breaks
-        # swagger and django model callable defaults. Override accordingly.
+        # Include only explicit, non-null defaults. Django model defaults can be callables.
         json_schema = self.generate_inner(schema["schema"])
 
         default = None

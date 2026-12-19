@@ -87,7 +87,7 @@ def test_command_docstring_groups_command_args_before_base_args():
         for line in doc.splitlines()
         if line.startswith("    ") and ":" in line
     ]
-    command_args = {"--api", "--output", "--indent", "--sorted"}
+    command_args = {"--api", "--output", "--indent", "--sorted", "--include-internal"}
     cmd_positions = [i for i, n in enumerate(names) if n in command_args]
     base_positions = [i for i, n in enumerate(names) if n not in command_args]
     assert cmd_positions and base_positions, names
