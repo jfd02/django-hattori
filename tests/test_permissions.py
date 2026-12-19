@@ -261,7 +261,7 @@ def test_check_returning_a_response_answers_with_it():
 
     class Gate(BasePermission):
         def check(self, request):
-            return HttpResponseForbidden("go away")
+            return HttpResponseForbidden("go away", content_type="text/plain")
 
     @api.get("/sync", permissions=[Gate()])
     def sync_view(request) -> Out:
@@ -281,7 +281,7 @@ async def test_check_returning_a_response_answers_with_it_on_async_view():
 
     class Gate(BasePermission):
         def check(self, request):
-            return HttpResponseForbidden("go away")
+            return HttpResponseForbidden("go away", content_type="text/plain")
 
     @api.get("/async", permissions=[Gate()])
     async def async_view(request) -> Out:

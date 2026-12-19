@@ -397,7 +397,7 @@ def test_sync_auth_returning_a_response_answers_with_it():
 
     class RefusingAuth(APIKeyQuery):
         def authenticate(self, request, key):
-            return HttpResponseForbidden("go away")
+            return HttpResponseForbidden("go away", content_type="text/plain")
 
     api = HattoriAPI()
 

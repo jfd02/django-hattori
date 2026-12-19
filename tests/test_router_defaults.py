@@ -73,10 +73,10 @@ def test_custom_router_registration_hooks():
             options["tags"] = ["custom"]
             return super().api_operation(methods, path, **options)
 
-        def add_api_operation(self, path, methods, view_func, **options):
+        def add_api_operation(self, path, methods, endpoint, **options):
             assert options["deprecated"] is None
             options["url_name"] = "custom_url"
-            return super().add_api_operation(path, methods, view_func, **options)
+            return super().add_api_operation(path, methods, endpoint, **options)
 
     router = CustomRouter()
     api = HattoriAPI(default_router=router)

@@ -10,7 +10,6 @@ from django.http import FileResponse, HttpResponse, StreamingHttpResponse
 from django.test import RequestFactory
 
 from hattori import SSE, HattoriAPI, Router
-from hattori.decorators import decorate_view
 from hattori.errors import ConfigError, HttpError
 from hattori.testing import TestAsyncClient, TestClient
 
@@ -222,7 +221,7 @@ def test_head_does_not_pull_a_stream_an_exception_handler_answers_with():
 
     @api.exception_handler(PermissionDenied)
     def streamed(request, exc):
-        return StreamingHttpResponse(chunks(), status=403)
+        return StreamingHttpResponse(chunks(), content_type="text/plain", status=403)
 
     def denies(view):
         @wraps(view)
@@ -232,7 +231,7 @@ def test_head_does_not_pull_a_stream_an_exception_handler_answers_with():
         return wrapper
 
     @api.get("/limited")
-    @decorate_view(denies)
+    @denies
     def limited(request) -> str:
         return "ok"
 
@@ -253,7 +252,9 @@ def test_head_does_not_pull_a_streamed_error_wherever_it_comes_from():
 
     @api.exception_handler(HttpError)
     def streamed(request, exc):
-        return StreamingHttpResponse(chunks(), status=exc.status_code)
+        return StreamingHttpResponse(
+            chunks(), content_type="text/plain", status=exc.status_code
+        )
 
     @api.post("/write-only")
     def write_only(request) -> str:

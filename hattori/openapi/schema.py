@@ -225,8 +225,8 @@ class OpenAPISchema(dict):
         routes = []
         # Use bound routers to ensure operations have correct auth/tags
         for bound_router in self.api._get_bound_routers():
-            for path, path_view in bound_router.path_operations.items():
-                path_methods = self.methods(path_view.operations, bound_router)
+            for path, route_ops in bound_router.path_operations.items():
+                path_methods = self.methods(route_ops.operations, bound_router)
                 if path_methods:
                     route = "/".join([i for i in (bound_router.prefix, path) if i])
                     routes.append((route, path_methods))

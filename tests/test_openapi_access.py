@@ -100,7 +100,7 @@ def _refused_by_a_handler(chunks):
 
     @api.exception_handler(AuthenticationError)
     def streamed(request, exc):
-        return StreamingHttpResponse(chunks(), status=401)
+        return StreamingHttpResponse(chunks(), content_type="text/plain", status=401)
 
     return api
 
@@ -110,14 +110,14 @@ def _rejected_and_answered_by_a_handler(chunks):
 
     @api.exception_handler(ConfigError)
     def streamed(request, exc):
-        return StreamingHttpResponse(chunks(), status=401)
+        return StreamingHttpResponse(chunks(), content_type="text/plain", status=401)
 
     return api
 
 
 def _refused_by_the_auth_itself(chunks):
     def streams(request):
-        return StreamingHttpResponse(chunks(), status=401)
+        return StreamingHttpResponse(chunks(), content_type="text/plain", status=401)
 
     return HattoriAPI(auth=streams)
 
@@ -212,16 +212,6 @@ def test_schema_runs_async_auth():
     assert client.get("/openapi.json?key=k").status_code == 200
 
 
-def test_docs_decorator_wraps_the_guarded_schema():
-    def decorator(view):
-        def wrapper(request, **kwargs):
-            response = view(request, **kwargs)
-            response["X-Docs"] = "yes"
-            return response
-
-        return wrapper
-
-    client = TestClient(HattoriAPI(auth=Key(), docs_decorator=decorator))
-    response = client.get("/openapi.json")
-    assert response.status_code == 401
-    assert response["X-Docs"] == "yes"
+def test_removed_schema_decorator_cannot_silently_drop_access_checks():
+    with pytest.raises(TypeError, match="docs_decorator"):
+        HattoriAPI(docs_decorator=lambda callback: callback)

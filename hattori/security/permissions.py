@@ -84,7 +84,7 @@ class BasePermission(ABC):
 
     * ``True`` — the check passes, move on.
     * ``Allow(context_manager)`` — pass and enter the context after all checks
-      pass. Contexts surround input validation, the view and response rendering,
+      pass. Contexts surround input validation, the endpoint and response serialization,
       and exit in reverse order, including on exceptions.
     * ``False``/``None`` — denied; the framework returns a ``403`` using this
       permission's :attr:`message`. The OpenAPI spec documents that ``403`` on

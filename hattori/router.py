@@ -5,17 +5,18 @@ from dataclasses import dataclass, field, replace
 from typing import (
     TYPE_CHECKING,
     Any,
+    Literal,
     Unpack,
 )
 
 from django.urls import URLPattern
 from django.urls import path as django_path
 from django.utils.module_loading import import_string
+from django.views.decorators.csrf import csrf_exempt
 
 from hattori.constants import NOT_SET
-from hattori.decorators import DecoratorMode
 from hattori.errors import ConfigError
-from hattori.operation import PathView, _OperationKwargs, _OperationOptions
+from hattori.operation import PathOperations, _OperationKwargs, _OperationOptions
 from hattori.security.permissions import validate_permissions
 from hattori.types import TCallable
 from hattori.utils import normalize_path, replace_path_param_notation
@@ -43,9 +44,7 @@ class RouterMount:
     auth: Any = NOT_SET
     permissions: Any = NOT_SET
     tags: list[str] | None = None
-    inherited_decorators: list[tuple[Callable[..., Any], DecoratorMode]] = field(
-        default_factory=list
-    )
+    inherited_decorators: list[Callable[..., Any]] = field(default_factory=list)
     # Inherited auth/permissions/tags from parent routers (for nested inheritance)
     inherited_auth: Any = NOT_SET
     inherited_permissions: Any = NOT_SET
@@ -96,7 +95,7 @@ class _RouterRegistration:
     def build_mounts(
         self,
         path: str,
-        inherited_decorators: list[tuple[Callable[..., Any], DecoratorMode]],
+        inherited_decorators: list[Callable[..., Any]],
         *,
         inherited_auth: Any = NOT_SET,
         inherited_tags: list[str] | None = None,
@@ -172,7 +171,7 @@ class BoundRouter:
         self.tags = mount.effective_tags
 
         # Clone operations and apply decorators
-        self.path_operations: dict[str, PathView] = {}
+        self.path_operations: dict[str, PathOperations] = {}
         self._bind_operations()
 
     def _bind_operations(self) -> None:
@@ -181,10 +180,10 @@ class BoundRouter:
             self.mount.inherited_decorators + self.template._decorators
         )
 
-        for path, path_view in self.template.path_operations.items():
-            cloned_view = path_view.clone()
+        for path, route_ops in self.template.path_operations.items():
+            cloned_ops = route_ops.clone()
 
-            for operation in cloned_view.operations:
+            for operation in cloned_ops.operations:
                 # Bind to API
                 operation.api = self.api
 
@@ -220,17 +219,10 @@ class BoundRouter:
                     operation.tags = self.tags
 
                 # Apply decorators (fresh application - no tracking needed)
-                for decorator, mode in effective_decorators:
-                    if mode == "view":
-                        operation.run = decorator(operation.run)  # type: ignore
-                    elif mode == "operation":
-                        operation.view_func = decorator(operation.view_func)
-                    else:
-                        raise ValueError(
-                            f"Invalid decorator mode: {mode}"
-                        )  # pragma: no cover
+                for decorator in effective_decorators:
+                    operation.endpoint = decorator(operation.endpoint)
 
-            self.path_operations[path] = cloned_view
+            self.path_operations[path] = cloned_ops
 
     def urls_paths(self, prefix: str) -> collections.abc.Iterator[URLPattern]:
         """Generate URL patterns for this bound router."""
@@ -245,7 +237,7 @@ class BoundRouter:
 
 def _url_patterns(
     prefix: str,
-    path_operations: dict[str, PathView],
+    path_operations: dict[str, PathOperations],
     api: HattoriAPI | None,
     router: Router,
     url_name_prefix: str | None = None,
@@ -253,19 +245,36 @@ def _url_patterns(
     # An operation without an explicit url_name is named by the API; without
     # an API it is left unnamed.
     prefix = replace_path_param_notation(prefix)
-    for path, path_view in path_operations.items():
+    for path, route_ops in path_operations.items():
         route = "/".join([i for i in (prefix, replace_path_param_notation(path)) if i])
         # to skip lot of checks we simply treat double slash as a mistake:
         route = normalize_path(route).lstrip("/")
 
-        for operation in path_view.operations:
+        for operation in route_ops.operations:
             url_name = getattr(operation, "url_name", "")
             if not url_name and api is not None:
                 url_name = api.get_operation_url_name(operation, router=router)
                 if url_name_prefix and url_name:
                     url_name = f"{url_name_prefix}_{url_name}"
 
-            yield django_path(route, path_view.get_view(), name=url_name)
+            yield django_path(route, _django_callback(route_ops), name=url_name)
+
+
+def _django_callback(route: PathOperations) -> Callable[..., Any]:
+    """Adapt a path's dispatcher to Django's URL and middleware conventions."""
+    # Cookie auth handles CSRF inside the operation.
+    callback = csrf_exempt(route._dispatch_async if route.is_async else route._dispatch)
+    # Django checks the resolved callback once for all HTTP methods. Only opt
+    # out of a database transaction if every endpoint on the path opted out.
+    non_atomic = set.intersection(
+        *(
+            set(getattr(op.endpoint, "_non_atomic_requests", ()))
+            for op in route.operations
+        )
+    )
+    if non_atomic:
+        callback._non_atomic_requests = non_atomic  # type: ignore
+    return callback
 
 
 class _HTTPMethodDecorators:
@@ -334,9 +343,9 @@ class Router(_HTTPMethodDecorators):
         self.exclude_defaults = exclude_defaults
         self.exclude_none = exclude_none
 
-        self.path_operations: dict[str, PathView] = {}
+        self.path_operations: dict[str, PathOperations] = {}
         self._routers: list[_RouterRegistration] = []
-        self._decorators: list[tuple[Callable[..., Any], DecoratorMode]] = []
+        self._decorators: list[Callable[..., Any]] = []
 
     def _freeze(self) -> None:
         """Mark router as frozen - no more modifications allowed."""
@@ -372,12 +381,12 @@ class Router(_HTTPMethodDecorators):
     def _operation_decorator(
         self, methods: list[str], path: str, options: _OperationOptions
     ) -> Callable[[TCallable], TCallable]:
-        def decorator(view_func: TCallable) -> TCallable:
+        def decorator(endpoint: TCallable) -> TCallable:
             if self.add_api_operation == self._default_add_api_operation:
-                self._add_api_operation(path, methods, view_func, options)
+                self._add_api_operation(path, methods, endpoint, options)
             else:
-                self.add_api_operation(path, methods, view_func, **vars(options))
-            return view_func
+                self.add_api_operation(path, methods, endpoint, **vars(options))
+            return endpoint
 
         return decorator
 
@@ -385,10 +394,10 @@ class Router(_HTTPMethodDecorators):
         self,
         path: str,
         methods: list[str],
-        view_func: Callable[..., Any],
+        endpoint: Callable[..., Any],
         **options: Unpack[_OperationKwargs],
     ) -> None:
-        self._add_api_operation(path, methods, view_func, _OperationOptions(**options))
+        self._add_api_operation(path, methods, endpoint, _OperationOptions(**options))
 
     _default_add_api_operation = add_api_operation
 
@@ -396,15 +405,15 @@ class Router(_HTTPMethodDecorators):
         self,
         path: str,
         methods: list[str],
-        view_func: Callable[..., Any],
+        endpoint: Callable[..., Any],
         options: _OperationOptions,
     ) -> None:
         self._check_not_frozen()
         # Let Pydantic handle UUID conversion and validation.
         path = re.sub(r"\{uuid:(\w+)\}", r"{uuidstr:\1}", path, flags=re.IGNORECASE)
-        path_view = self.path_operations.get(path)
-        if path_view is None:
-            path_view = self.path_operations[path] = PathView()
+        route_ops = self.path_operations.get(path)
+        if route_ops is None:
+            route_ops = self.path_operations[path] = PathOperations()
 
         defaults = {}
         for name in ("by_alias", "exclude_unset", "exclude_defaults", "exclude_none"):
@@ -413,7 +422,7 @@ class Router(_HTTPMethodDecorators):
                 defaults[name] = value
         if defaults:
             options = replace(options, **defaults)
-        path_view._add_operation(path, methods, view_func, options)
+        route_ops._add_operation(path, methods, endpoint, options)
 
     def urls_paths(
         self, prefix: str, api: HattoriAPI | None = None
@@ -458,26 +467,18 @@ class Router(_HTTPMethodDecorators):
     def add_decorator(
         self,
         decorator: Callable[..., Any],
-        mode: DecoratorMode = "operation",
+        mode: Literal["operation"] = "operation",
     ) -> None:
-        """
-        Add a decorator to be applied to all operations in this router.
-
-        Args:
-            decorator: The decorator function to apply
-            mode: "operation" (default) applies after validation,
-                  "view" applies before validation
-        """
+        """Wrap each endpoint after access checks and input validation."""
         self._check_not_frozen()
-        if mode not in ("view", "operation"):
+        if mode != "operation":
             raise ValueError(f"Invalid decorator mode: {mode}")
-        self._decorators.append((decorator, mode))
+        self._decorators.append(decorator)
 
     def build_routers(
         self,
         prefix: str,
-        inherited_decorators: list[tuple[Callable[..., Any], DecoratorMode]]
-        | None = None,
+        inherited_decorators: list[Callable[..., Any]] | None = None,
         inherited_auth: Any = NOT_SET,
         inherited_tags: list[str] | None = None,
         inherited_permissions: Any = NOT_SET,
@@ -552,23 +553,16 @@ class Router(_HTTPMethodDecorators):
 
     def _apply_decorators_to_operations(self) -> None:
         """Apply all stored decorators to operations in this router"""
-        for path_view in self.path_operations.values():
-            for operation in path_view.operations:
+        for route_ops in self.path_operations.values():
+            for operation in route_ops.operations:
                 # Track what decorators have already been applied to avoid duplicates
                 applied_decorators = getattr(operation, "_applied_decorators", [])
 
                 # Apply decorators that haven't been applied yet
-                for decorator, mode in self._decorators:
-                    if (decorator, mode) not in applied_decorators:
-                        if mode == "view":
-                            operation.run = decorator(operation.run)  # type: ignore
-                        elif mode == "operation":
-                            operation.view_func = decorator(operation.view_func)
-                        else:
-                            raise ValueError(
-                                f"Invalid decorator mode: {mode}"
-                            )  # pragma: no cover
-                        applied_decorators.append((decorator, mode))
+                for decorator in self._decorators:
+                    if decorator not in applied_decorators:
+                        operation.endpoint = decorator(operation.endpoint)
+                        applied_decorators.append(decorator)
 
                 # Store what decorators have been applied
                 operation._applied_decorators = applied_decorators  # type: ignore[attr-defined]

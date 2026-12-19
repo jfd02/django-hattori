@@ -5,7 +5,6 @@ import pytest
 from django.core.exceptions import PermissionDenied
 
 from hattori import APIReturn, BasePermission, HattoriAPI, Schema
-from hattori.decorators import decorate_view
 from hattori.errors import HttpError
 from hattori.renderers import BaseRenderer
 from hattori.security import APIKeyQuery
@@ -121,12 +120,12 @@ async def test_exception_handlers_never_run_on_the_event_loop():
         return "async"
 
     @api.post("/mixed")
-    @decorate_view(denies)
+    @denies
     def write(request) -> str:
         return "sync"
 
     @api.get("/decorated")
-    @decorate_view(denies_async)
+    @denies_async
     async def decorated(request) -> str:
         return "async"
 

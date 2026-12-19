@@ -19,7 +19,6 @@ from django.urls import path, resolve
 from someapp.models import Event
 
 from hattori import JSONL, Allow, ApiError, BasePermission, Created, HattoriAPI
-from hattori.decorators import decorate_view
 from hattori.errors import ConfigError, HttpError
 from hattori.security import HttpBearer
 from hattori.testing import TestAsyncClient, TestClient
@@ -189,7 +188,7 @@ def permission_django_raised(request) -> str:
 
 
 @api.post("decorator-raised")
-@decorate_view(writes_then_denies)
+@writes_then_denies
 def decorator_raised(request) -> str:
     return "ok"
 

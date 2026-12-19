@@ -6,6 +6,7 @@ from collections.abc import Callable
 from typing import (
     TYPE_CHECKING,
     Any,
+    Literal,
     TypeVar,
 )
 
@@ -15,7 +16,6 @@ from django.http.response import HttpResponseBase
 from django.urls import URLPattern, URLResolver, get_resolver, get_urlconf, reverse
 
 from hattori.constants import NOT_SET, NOT_SET_TYPE
-from hattori.decorators import DecoratorMode
 from hattori.errors import (
     ConfigError,
     ValidationError,
@@ -29,7 +29,7 @@ from hattori.openapi.urls import (
     get_root_url,
     shared_namespace_error,
 )
-from hattori.operation import _OperationKwargs
+from hattori.operation import _check_response, _is_html, _OperationKwargs
 from hattori.renderers import BaseRenderer, JSONRenderer
 from hattori.router import (
     BoundRouter,
@@ -69,7 +69,6 @@ class HattoriAPI(_HTTPMethodDecorators):
         description: str = "",
         openapi_url: str | None = "/openapi.json",
         docs_url: None = None,
-        docs_decorator: Callable[[TCallable], TCallable] | None = None,
         docs_auth: collections.abc.Sequence[Callable[..., Any]]
         | Callable[..., Any]
         | NOT_SET_TYPE
@@ -98,7 +97,6 @@ class HattoriAPI(_HTTPMethodDecorators):
             openapi_url: The relative URL for the OpenAPI schema, or None to disable it.
             openapi_extra: Additional attributes for the OpenAPI schema.
             docs_url: Only None is accepted for compatibility with older configurations.
-            docs_decorator: A decorator applied to the OpenAPI schema view.
             docs_auth: By default the schema inherits API-wide authentication and
                 permissions. Set this to replace both checks or to None for public access.
             servers: List of target hosts used in openAPI spec.
@@ -114,10 +112,11 @@ class HattoriAPI(_HTTPMethodDecorators):
                 "Hattori no longer serves interactive documentation. Remove docs_url "
                 "and use openapi_url to configure the JSON schema endpoint."
             )
-        self.docs_decorator = docs_decorator
         self.servers = servers or []
         self.urls_namespace = urls_namespace or f"api-{self.version}"
         self.renderer = renderer or JSONRenderer()
+        if _is_html(self.renderer.media_type or ""):
+            raise ConfigError("Hattori does not support HTML renderers.")
         self._content_type = (
             f"{self.renderer.media_type}; charset={self.renderer.charset}"
         )
@@ -171,17 +170,9 @@ class HattoriAPI(_HTTPMethodDecorators):
     def add_decorator(
         self,
         decorator: Callable[..., Any],
-        mode: DecoratorMode = "operation",
+        mode: Literal["operation"] = "operation",
     ) -> None:
-        """
-        Add a decorator to be applied to all operations in the entire API.
-
-        Args:
-            decorator: The decorator function to apply
-            mode: "operation" (default) applies after validation,
-                  "view" applies before validation
-        """
-        # Store decorator on default router - will be inherited by all routers during build
+        """Wrap each endpoint after access checks and input validation."""
         self.default_router.add_decorator(decorator, mode)
 
     def add_router(
@@ -301,21 +292,21 @@ class HattoriAPI(_HTTPMethodDecorators):
     def _validate_unique_operation_ids(self, bound_routers: list[BoundRouter]) -> None:
         seen: dict[str, Callable[..., Any]] = {}
         for bound_router in bound_routers:
-            for path_view in bound_router.path_operations.values():
-                for operation in path_view.operations:
+            for route_ops in bound_router.path_operations.values():
+                for operation in route_ops.operations:
                     if not operation.include_in_schema:
                         continue
                     for method in operation.methods:
                         op_id = get_operation_id(self, operation, bound_router, method)
                         if op_id in seen:
-                            first, view = seen[op_id], operation.view_func
+                            first, endpoint = seen[op_id], operation.endpoint
                             raise ConfigError(
                                 f'Duplicate operation_id "{op_id}" '
                                 f"(at {first.__module__}.{first.__name__} "
-                                f"and {view.__module__}.{view.__name__}). "
-                                "Pass an explicit operation_id= or rename the view."
+                                f"and {endpoint.__module__}.{endpoint.__name__}). "
+                                "Pass an explicit operation_id= or rename the endpoint."
                             )
-                        seen[op_id] = operation.view_func
+                        seen[op_id] = operation.endpoint
 
     def get_root_path(self, path_params: dict[str, Any]) -> str:
         error = shared_namespace_error(self, get_resolver(get_urlconf()))
@@ -380,7 +371,7 @@ class HattoriAPI(_HTTPMethodDecorators):
     def get_openapi_operation_id(
         self, operation: Operation, router: BoundRouter
     ) -> str:
-        name = operation.view_func.__name__
+        name = operation.endpoint.__name__
         prefix = re.sub(r"\{[^}]+\}", "", router.prefix or "")
         prefix = re.sub(r"/+", "/", prefix).strip("/")
         if prefix:
@@ -392,7 +383,7 @@ class HattoriAPI(_HTTPMethodDecorators):
         Get the default URL name to use for an operation if it wasn't
         explicitly provided.
         """
-        return operation.view_func.__name__
+        return operation.endpoint.__name__
 
     def add_exception_handler(
         self, exc_class: type[_E], handler: ExcHandler[_E]
@@ -433,6 +424,7 @@ class HattoriAPI(_HTTPMethodDecorators):
                     f"The exception handler for {type(exc).__name__} returned "
                     f"{type(response).__name__}, not a response."
                 ) from exc
+            _check_response(response)
             return response
         except Exception as unanswered:
             # Noted so that whoever catches this again on its way to Django can

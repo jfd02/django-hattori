@@ -67,25 +67,25 @@ from hattori.security.base import (
     declared_auth_responses,
 )
 from hattori.security.permissions import Allow, BasePermission, validate_permissions
-from hattori.signature import ViewSignature
+from hattori.signature import OperationSignature
 from hattori.streaming import StreamFormat, _serialize_item
 from hattori.utils import await_result, close_unawaited, is_async_callable
 
 if TYPE_CHECKING:
     from hattori import HattoriAPI  # pragma: no cover
 
-__all__ = ["Guard", "Operation", "PathView"]
+__all__ = ["Guard", "Operation", "PathOperations"]
 
 # Sentinel marking that a streamed generator produced no items at all.
 _NO_FIRST_ITEM = object()
 
 
 class _StreamContent:
-    """A stream's chunks, which close the iterator the view gave when closed.
+    """A stream's chunks, which close the iterator the endpoint gave when closed.
 
     Django closes a streaming response's content once the server is done with
     it, whether the stream ran out, failed or was cut short, as it closes a
-    FileResponse's file. Closing only the chunks would leave the view's
+    FileResponse's file. Closing only the chunks would leave the endpoint's
     iterator as it was: a generator suspended in its ``try`` or ``with``, an
     iterator still holding its cursor or file.
     """
@@ -130,17 +130,38 @@ def _rollback_returned_error(request: HttpRequest, result: Any) -> None:
 
 
 _SCOPED_STREAM_ERROR = "Allow contexts cannot be used with streaming responses."
+_TEMPLATE_ERROR = (
+    "Hattori does not support template responses or deferred rendering. "
+    "Return data matching the endpoint's declared response type."
+)
 
 
-def _require_rendered(response: object) -> None:
-    # Django would call render() after the permission context has closed.
-    if callable(getattr(response, "render", None)) and not getattr(
-        response, "is_rendered", False
-    ):
-        raise ConfigError(
-            "Allow does not support deferred rendering. "
-            "Return data matching the endpoint's declared response type."
+def _is_html(content_type: str) -> bool:
+    return content_type.partition(";")[0].strip().lower() in {
+        "text/html",
+        "application/xhtml+xml",
+    }
+
+
+def _response_error(response: HttpResponseBase, scoped: bool) -> str | None:
+    if scoped and isinstance(response, StreamingHttpResponse):
+        return _SCOPED_STREAM_ERROR
+    # Django calls render() after dispatch, even on an already rendered template.
+    if callable(getattr(response, "render", None)):
+        return _TEMPLATE_ERROR
+    if _is_html(response.get("Content-Type", "")):
+        disposition = response.get("Content-Disposition", "").partition(";")[0]
+        if disposition.strip().lower() == "attachment":
+            return None
+        # Django gives even empty responses and redirects a default HTML type.
+        if isinstance(response, HttpResponse) and not response.content:
+            del response["Content-Type"]
+            return None
+        return (
+            "Hattori does not serve HTML. Return API data or specify a non-HTML "
+            "content_type for a raw response."
         )
+    return None
 
 
 def _close_stream_resources(response: StreamingHttpResponse) -> None:
@@ -154,9 +175,9 @@ def _close_stream_resources(response: StreamingHttpResponse) -> None:
     response.closed = True
 
 
-async def _areject_scoped_stream(response: StreamingHttpResponse) -> None:
+async def _aclose_stream_resources(response: StreamingHttpResponse) -> None:
     # Django's closers only cover synchronous close(). Run aclose() in the
-    # view's task so it can reset any ContextVar tokens the iterator holds.
+    # endpoint's task so it can reset any ContextVar tokens the iterator holds.
     if response.is_async:
         aclose = getattr(getattr(response, "_iterator", None), "aclose", None)
         if aclose is not None:
@@ -175,17 +196,18 @@ async def _areject_scoped_stream(response: StreamingHttpResponse) -> None:
             else:
                 close()
     response.closed = True
-    raise ConfigError(_SCOPED_STREAM_ERROR)
 
 
-def _check_scoped_response(response: object) -> None:
-    if not isinstance(response, StreamingHttpResponse):
-        _require_rendered(response)
-    elif response.is_async:
-        async_to_sync(_areject_scoped_stream)(response)
-    else:
-        _close_stream_resources(response)
-        raise ConfigError(_SCOPED_STREAM_ERROR)
+def _check_response(response: HttpResponseBase, *, scoped: bool = False) -> None:
+    error = _response_error(response, scoped)
+    if error is None:
+        return
+    if isinstance(response, StreamingHttpResponse):
+        if response.is_async:
+            async_to_sync(_aclose_stream_resources)(response)
+        else:
+            _close_stream_resources(response)
+    raise ConfigError(error)
 
 
 def drop_stream_for_head(
@@ -248,7 +270,7 @@ async def _call_async_permission(
     permission: BasePermission, request: HttpRequest, path_params: dict[str, Any]
 ) -> Any:
     # A marked coroutine function may create a Task as soon as it is called.
-    # Invoke it on the loop that will await it, even for a synchronous view.
+    # Invoke it on the loop that will await it, even for a synchronous endpoint.
     result = _call_permission(permission, request, path_params)
     return await result if inspect.isawaitable(result) else result
 
@@ -283,7 +305,9 @@ def _permission_contexts(grants: list[Allow]) -> Iterator[None]:
         for grant in grants:
             manager = grant.context_manager
             if not isinstance(manager, AbstractContextManager):
-                raise ConfigError("An async permission context requires an async view.")
+                raise ConfigError(
+                    "An async permission context requires an async endpoint."
+                )
             stack.enter_context(manager)
         yield
         return
@@ -299,7 +323,7 @@ async def _async_permission_contexts(grants: list[Allow]) -> AsyncIterator[None]
             if isinstance(manager, AbstractAsyncContextManager):
                 await stack.enter_async_context(manager)
             else:
-                # Keep ContextVar tokens in the same task as the view.
+                # Keep ContextVar tokens in the same task as the endpoint.
                 stack.enter_context(manager)
         yield
         return
@@ -376,32 +400,32 @@ def _response_arms(annotation: Any) -> Iterator[Any]:
         yield annotation
 
 
-def _parse_return_annotation(view_func: Callable[..., Any]) -> _ParsedAnnotation:
+def _parse_return_annotation(endpoint: Callable[..., Any]) -> _ParsedAnnotation:
     """Read the responses declared by the function's return type annotation.
 
     Supports two arm forms (mixable in a Union):
         -> UserOut                    # bare type = implicit status 200
         -> UserOut | UserNotFound     # APIReturn subclass = its .code
     """
-    hints = get_type_hints(view_func, include_extras=True)
+    hints = get_type_hints(endpoint, include_extras=True)
     annotation = hints.get("return", inspect.Parameter.empty)
 
     # If the function has no return annotation, check __wrapped__ (for decorators
     # that don't use functools.wraps)
-    if annotation is inspect.Parameter.empty and hasattr(view_func, "__wrapped__"):
-        hints = get_type_hints(view_func.__wrapped__, include_extras=True)
+    if annotation is inspect.Parameter.empty and hasattr(endpoint, "__wrapped__"):
+        hints = get_type_hints(endpoint.__wrapped__, include_extras=True)
         annotation = hints.get("return", inspect.Parameter.empty)
 
     if annotation is inspect.Parameter.empty:
         raise ConfigError(
-            f"Function {view_func.__name__} must have a return type annotation."
+            f"Function {endpoint.__name__} must have a return type annotation."
         )
 
     parsed = _ParsedAnnotation()
     arms_per_status: Counter[int] = Counter()
     bare_bodies = 0
     for arm in _response_arms(annotation):
-        declared = declared_response(arm, view_func.__name__)
+        declared = declared_response(arm, endpoint.__name__)
         is_bare = declared is None
         if declared is None:
             declared = DeclaredResponse(code=200, body=arm, description="")
@@ -409,11 +433,17 @@ def _parse_return_annotation(view_func: Callable[..., Any]) -> _ParsedAnnotation
         # Bare, or as the body of a response: ``Created[JSONL[Item]]``.
         body = declared.body
         stream = without_metadata(body)
+        if (
+            isinstance(stream, type)
+            and issubclass(stream, HttpResponseBase)
+            and callable(getattr(stream, "render", None))
+        ):
+            raise ConfigError(_TEMPLATE_ERROR)
         stream_format = _stream_format(stream)
         if stream_format is not None:
             if parsed.stream_format is not None:
                 raise ConfigError(
-                    f"{view_func.__name__} declares more than one stream in its "
+                    f"{endpoint.__name__} declares more than one stream in its "
                     f"return type. An operation streams one thing."
                 )
             parsed.stream_format = stream_format
@@ -430,15 +460,15 @@ def _parse_return_annotation(view_func: Callable[..., Any]) -> _ParsedAnnotation
     if parsed.stream_status is not None and arms_per_status[parsed.stream_status] > 1:
         # Which of the two a result is could only be guessed at.
         raise ConfigError(
-            f"{view_func.__name__} declares both a stream and another response "
+            f"{endpoint.__name__} declares both a stream and another response "
             f"for status {parsed.stream_status}. Give the other one a status of "
             f"its own."
         )
     if parsed.stream_format is not None and bare_bodies:
-        # What the view returns bare is its stream, so the other could not be
+        # What the endpoint returns bare is its stream, so the other could not be
         # told from it either.
         raise ConfigError(
-            f"{view_func.__name__} declares a stream and a bare response beside "
+            f"{endpoint.__name__} declares a stream and a bare response beside "
             f"it. What it returns bare is its stream: declare the other as a "
             f"response class."
         )
@@ -465,11 +495,7 @@ def _merge_response_schemas(
 
 
 class Guard:
-    """The auth and permissions in front of a view, and the answers they give.
-
-    An :class:`Operation` is a guard with an endpoint behind it. A view that is
-    not an operation, such as the OpenAPI schema, is put behind one on its own.
-    """
+    """Shared access checks for operations and the OpenAPI schema."""
 
     def __init__(
         self,
@@ -620,27 +646,26 @@ class Guard:
     def refuse(
         self, request: HttpRequest, path_params: dict[str, Any]
     ) -> HttpResponseBase | None:
-        """Check access alone. Use guard_view to keep contexts open around a view."""
-        return self.guard_view(request, path_params, lambda: None)
+        """Check access alone. Use guard_call to keep contexts open around a callback."""
+        return self.guard_call(request, path_params, lambda: None)
 
-    def guard_view[T](
-        self, request: HttpRequest, path_params: dict[str, Any], view: Callable[[], T]
+    def guard_call[T](
+        self, request: HttpRequest, path_params: dict[str, Any], call: Callable[[], T]
     ) -> HttpResponseBase | T:
-        """Run a non-operation view under the same checks as an endpoint."""
+        """Run a callback under the same checks as an endpoint."""
         try:
             outcome = self._run_checks(
                 request, self.api.create_temporal_response(request), path_params
             )
             if isinstance(outcome, HttpResponseBase):
                 return self._with_auth_challenge(outcome)
-            if outcome:
-                with _permission_contexts(outcome):
-                    response = view()
-                    _check_scoped_response(response)
-                    return response
+            with _permission_contexts(outcome) if outcome else nullcontext():
+                response = call()
+                if isinstance(response, HttpResponseBase):
+                    _check_response(response, scoped=bool(outcome))
+                return response
         except Exception as exc:
             return self._with_auth_challenge(self._escaped_exception(request, exc))
-        return view()
 
     def _with_auth_challenge(self, response: HttpResponseBase) -> HttpResponseBase:
         if (
@@ -735,14 +760,14 @@ class Guard:
         if isinstance(failure, _Refused):
             return self._on_exception(request, failure.exception())
         response = self._result_to_response(request, failure, temporal_response)
+        _check_response(response)
         _rollback_returned_error(request, failure)
         return response
 
     def _escaped_exception(self, request: HttpRequest, exc: Exception) -> HttpResponse:
         """Answer an exception that got out of the checks or of ``run``.
 
-        Either a rejected check result or a view decorator raised it, or the
-        handlers already left it unanswered and it goes on to Django.
+        Handlers may already have declined it. Only offer each error once.
         """
         if self.api.left_unanswered(request, exc):
             raise exc
@@ -791,7 +816,7 @@ class Guard:
         temporal_response.status_code = status
 
         if response_model is None:
-            # Nothing is rendered. Unless the view wrote a body of its own to
+            # Nothing is rendered. Unless the endpoint wrote a body of its own to
             # the response it was handed, there is none, and so no media type
             # to name for it either.
             if not temporal_response.content:
@@ -800,7 +825,7 @@ class Guard:
 
         ctx = {"request": request, "response_status": status}
 
-        # Whatever the view returned is validated against the declared type and
+        # Whatever the endpoint returned is validated against the declared type and
         # dumped through it, so only the fields that type declares go out. An
         # instance of the declared model, or of a subclass, passes validation
         # as is; it is never dumped by its own class.
@@ -900,7 +925,7 @@ class Operation(Guard):
         self,
         path: str,
         methods: list[str],
-        view_func: Callable[..., Any],
+        endpoint: Callable[..., Any],
         *,
         _options: _OperationOptions = _OperationOptions(),
         **overrides: Unpack[_OperationKwargs],
@@ -909,19 +934,19 @@ class Operation(Guard):
         self.is_async = False
         self.path: str = path
         self.methods: list[str] = methods
-        self.view_func: Callable[..., Any] = view_func
+        self.endpoint: Callable[..., Any] = endpoint
         if options.url_name is not None:
             self.url_name = options.url_name
 
-        # Refused before the view is read: reading its return type settles the
+        # Refused before the endpoint is read: reading its return type settles the
         # bodies of the errors it names.
         validate_permissions(options.permissions)
 
-        self.signature = ViewSignature(self.path, self.view_func)
+        self.signature = OperationSignature(self.path, self.endpoint)
         self.models: TModels = self.signature.models
 
         # Parse response schema from return type annotation
-        parsed = _parse_return_annotation(view_func)
+        parsed = _parse_return_annotation(endpoint)
         self.stream_format: type[StreamFormat] | None = parsed.stream_format
         self.stream_item_model: type[Schema] | None = None
         self._stream_status: int | None = parsed.stream_status
@@ -929,7 +954,7 @@ class Operation(Guard):
         super().__init__(
             auth=options.auth,
             permissions=options.permissions,
-            csrf_exempt=getattr(view_func, "csrf_exempt", False),
+            csrf_exempt=getattr(endpoint, "csrf_exempt", False),
             responses=parsed.responses,
             by_alias=options.by_alias or False,
             exclude_unset=options.exclude_unset or False,
@@ -945,7 +970,7 @@ class Operation(Guard):
             )
 
         self.operation_id = options.operation_id
-        self.summary = options.summary or self.view_func.__name__.title().replace(
+        self.summary = options.summary or self.endpoint.__name__.title().replace(
             "_", " "
         )
         self.description = options.description or self.signature.docstring
@@ -954,16 +979,21 @@ class Operation(Guard):
         self.include_in_schema = options.include_in_schema
         self.openapi_extra = options.openapi_extra
 
-        if hasattr(view_func, "_hattori_contribute_to_operation"):
+        if hasattr(endpoint, "_hattori_contribute_to_operation"):
             # Allow 3rd party code to contribute to the operation behavior
             callbacks: list[Callable[..., Any]] = (
-                view_func._hattori_contribute_to_operation
+                endpoint._hattori_contribute_to_operation
             )
             for callback in callbacks:
                 callback(self)
 
+    @property
+    def view_func(self) -> Callable[..., Any]:
+        """Compatibility for schema extensions that read the endpoint callable."""
+        return self.endpoint
+
     def _label(self) -> str:
-        return f"View {self.view_func.__name__}"
+        return f"Operation {self.endpoint.__name__}"
 
     def _build_response_models(self) -> None:
         super()._build_response_models()
@@ -984,7 +1014,7 @@ class Operation(Guard):
         cloned.is_async = self.is_async
         cloned.path = self.path
         cloned.methods = list(self.methods)
-        cloned.view_func = self.view_func
+        cloned.endpoint = self.endpoint
         cloned.api = cast("HattoriAPI", None)  # Will be set during binding
         cloned.csrf_exempt = self.csrf_exempt
 
@@ -1029,14 +1059,6 @@ class Operation(Guard):
         cloned.exclude_defaults = self.exclude_defaults
         cloned.exclude_none = self.exclude_none
 
-        # Re-apply run decorators (from decorate_view) to the clone's run method
-        # We can't just copy the decorated run because it's bound to the original instance
-        if hasattr(self, "_run_decorators") and self._run_decorators:
-            cloned._run_decorators = []  # type: ignore[attr-defined]
-            for deco in self._run_decorators:
-                cloned.run = deco(cloned.run)  # type: ignore
-                cloned._run_decorators.append(deco)  # type: ignore[attr-defined]
-
         return cloned
 
     def run(self, request: HttpRequest, **kw: Any) -> HttpResponseBase:
@@ -1046,14 +1068,13 @@ class Operation(Guard):
             return outcome
         try:
             with _permission_contexts(outcome) if outcome else nullcontext():
-                result = self._call_view(
+                result = self._call_endpoint(
                     request, kw, temporal_response, scoped=bool(outcome)
                 )
                 response = self._render_result(
                     request, result, temporal_response, self._stream_response
                 )
-                if outcome:
-                    _check_scoped_response(response)
+                _check_response(response, scoped=bool(outcome))
             _rollback_returned_error(request, result)
             return response
         except Exception as e:
@@ -1066,7 +1087,7 @@ class Operation(Guard):
             msg = f"{exc.args[0]}: {msg}" if exc.args else msg
             exc.args = (msg,) + exc.args[1:]
 
-    def _call_view(
+    def _call_endpoint(
         self,
         request: HttpRequest,
         path_params: dict[str, Any],
@@ -1080,9 +1101,9 @@ class Operation(Guard):
             raise ConfigError(_SCOPED_STREAM_ERROR)
         values = self._get_values(request, path_params, temporal_response)
         if self._stream_status is not None:
-            # The view can override the stream's declared status before yielding.
+            # The endpoint can override the stream's declared status before yielding.
             temporal_response.status_code = self._stream_status
-        return self.view_func(request, **values)
+        return self.endpoint(request, **values)
 
     def _render_result[T](
         self,
@@ -1207,10 +1228,10 @@ class AsyncOperation(Operation):
             async with (
                 _async_permission_contexts(outcome) if outcome else nullcontext()
             ):
-                result = self._call_view(
+                result = self._call_endpoint(
                     request, kw, temporal_response, scoped=bool(outcome)
                 )
-                # A streaming view can be an async generator or a coroutine returning one.
+                # A streaming endpoint can be an async generator or a coroutine returning one.
                 if not self.stream_format or inspect.isawaitable(result):
                     result = await result
                 response = self._render_result(
@@ -1218,11 +1239,11 @@ class AsyncOperation(Operation):
                 )
                 if not isinstance(response, HttpResponseBase):
                     response = await response
-                if outcome:
+                error = _response_error(response, scoped=bool(outcome))
+                if error is not None:
                     if isinstance(response, StreamingHttpResponse):
-                        await _areject_scoped_stream(response)
-                    else:
-                        _require_rendered(response)
+                        await _aclose_stream_resources(response)
+                    raise ConfigError(error)
             _rollback_returned_error(request, result)
             return response
         except Exception as e:
@@ -1246,7 +1267,7 @@ class AsyncOperation(Operation):
 
         async def content_iter() -> Any:
             # Django has no way to close an async stream's content, so the
-            # chunks close the view's iterator themselves: when the stream
+            # chunks close the endpoint's iterator themselves: when the stream
             # runs out or fails, or the chunks are closed for being cut short.
             try:
                 if first_item is _NO_FIRST_ITEM:
@@ -1292,7 +1313,7 @@ class AsyncOperation(Operation):
         )
 
 
-class PathView:
+class PathOperations:
     def __init__(self) -> None:
         self.operations: list[Operation] = []
         self._method_map: dict[str, Operation] = {}
@@ -1303,18 +1324,18 @@ class PathView:
         self,
         path: str,
         methods: list[str],
-        view_func: Callable[..., Any],
+        endpoint: Callable[..., Any],
         **options: Unpack[_OperationKwargs],
     ) -> Operation:
         return self._add_operation(
-            path, methods, view_func, _OperationOptions(**options)
+            path, methods, endpoint, _OperationOptions(**options)
         )
 
     def _add_operation(
         self,
         path: str,
         methods: list[str],
-        view_func: Callable[..., Any],
+        endpoint: Callable[..., Any],
         options: _OperationOptions,
     ) -> Operation:
         # Django names a request's method in capitals, whatever case it is
@@ -1330,16 +1351,16 @@ class PathView:
             self.url_name = options.url_name
 
         OperationClass = Operation
-        if is_async_callable(view_func) or inspect.isasyncgenfunction(view_func):
+        if is_async_callable(endpoint) or inspect.isasyncgenfunction(endpoint):
             self.is_async = True
             OperationClass = AsyncOperation
 
-        operation = OperationClass(path, methods, view_func, _options=options)
+        operation = OperationClass(path, methods, endpoint, _options=options)
 
         self.operations.append(operation)
         for method in methods:
             self._method_map[method] = operation
-        view_func._hattori_operation = operation  # type: ignore
+        endpoint._hattori_operation = operation  # type: ignore
 
         return operation
 
@@ -1347,14 +1368,9 @@ class PathView:
     def api(self) -> HattoriAPI:
         return self.operations[0].api
 
-    def clone(self) -> PathView:
-        """
-        Create a fresh copy of this PathView with cloned operations.
-
-        This method is used when mounting the same router multiple times
-        to ensure each mount has independent PathView and Operation instances.
-        """
-        cloned = PathView()
+    def clone(self) -> PathOperations:
+        """Give each router mount its own operations and method lookup."""
+        cloned = PathOperations()
         cloned.is_async = self.is_async
         cloned.url_name = self.url_name
         cloned.operations = [op.clone() for op in self.operations]
@@ -1363,51 +1379,7 @@ class PathView:
         }
         return cloned
 
-    def get_view(self) -> Callable[..., Any]:
-        # Create a unique view function for this PathView
-
-        if self.is_async:
-            # Create a wrapper for async view
-            async def async_view_wrapper(
-                request: HttpRequest, *args: Any, **kwargs: Any
-            ) -> HttpResponseBase:
-                return await self._async_view(request, *args, **kwargs)
-
-            # All django-hattori views are CSRF exempt at Django middleware level
-            # Cookie-based auth (APIKeyCookie) handles CSRF checking separately
-            async_view_wrapper.csrf_exempt = True  # type: ignore
-
-            return self._mark_non_atomic(async_view_wrapper)
-        else:
-            # Create a wrapper for sync view
-            def sync_view_wrapper(
-                request: HttpRequest, *args: Any, **kwargs: Any
-            ) -> HttpResponseBase:
-                return self._sync_view(request, *args, **kwargs)
-
-            # All django-hattori views are CSRF exempt at Django middleware level
-            # Cookie-based auth (APIKeyCookie) handles CSRF checking separately
-            sync_view_wrapper.csrf_exempt = True  # type: ignore
-
-            return self._mark_non_atomic(sync_view_wrapper)
-
-    def _mark_non_atomic(self, view: Callable[..., Any]) -> Callable[..., Any]:
-        """Carry ``transaction.non_atomic_requests`` over to the URL callback.
-
-        Django reads the marker off the callback it resolved, which is the
-        wrapper built above rather than the decorated endpoint. That one
-        callback serves every method of the path, so a database is opted out
-        only when all of them opted out.
-        """
-        non_atomic: set[str] | None = None
-        for operation in self.operations:
-            marker = set(getattr(operation.view_func, "_non_atomic_requests", ()))
-            non_atomic = marker if non_atomic is None else non_atomic & marker
-        if non_atomic:
-            view._non_atomic_requests = non_atomic  # type: ignore
-        return view
-
-    def _sync_view(self, request: HttpRequest, *a: Any, **kw: Any) -> HttpResponseBase:
+    def _dispatch(self, request: HttpRequest, *a: Any, **kw: Any) -> HttpResponseBase:
         response: HttpResponseBase
         operation = self._find_operation(request)
         if operation is None:
@@ -1418,7 +1390,7 @@ class PathView:
             response = operation._with_auth_challenge(response)
         return drop_stream_for_head(request, response)
 
-    async def _async_view(
+    async def _dispatch_async(
         self, request: HttpRequest, *a: Any, **kw: Any
     ) -> HttpResponseBase:
         # Whatever is answered here may run a handler, so not on the event loop.
@@ -1455,7 +1427,7 @@ class PathView:
         return operation
 
     def _implicit_head(self) -> Operation | None:
-        """The GET operation, where it also answers HEAD, as in Django's View.
+        """The GET operation, where it also answers HEAD, for this path.
 
         Not when HEAD is declared, nor for a declared stream, whose response is
         only built by starting it.
@@ -1478,7 +1450,7 @@ class PathView:
     def _undeclared_method(self, request: HttpRequest) -> HttpResponse:
         """Answer a method that no operation on this path declares."""
         if request.method == "OPTIONS":
-            # As in Django's View: no body, only Allow.
+            # OPTIONS has no body, only Allow.
             response = self.api.create_temporal_response(request)
             response["Content-Length"] = "0"
         else:

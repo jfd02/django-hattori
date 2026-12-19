@@ -7,10 +7,6 @@ from hattori import HattoriAPI, Router, Schema
 from hattori.testing import TestAsyncClient, TestClient
 
 
-class MessageResult(Schema):
-    message: str
-
-
 class MessageAsyncDecoratedResult(Schema):
     message: str
     async_operation_decorated: bool = False
@@ -41,18 +37,6 @@ def async_operation_decorator(func):
     return wrapper
 
 
-def async_view_decorator(func):
-    """Async decorator that adds a header before validation (view level)"""
-
-    @wraps(func)
-    async def wrapper(request, *args, **kwargs):
-        response = await func(request, *args, **kwargs)
-        response["X-Async-View-Decorator"] = "applied"
-        return response
-
-    return wrapper
-
-
 @pytest.mark.asyncio
 async def test_router_add_decorator_async_operation_mode():
     """Test add_decorator on router with async operations in OPERATION mode"""
@@ -76,29 +60,6 @@ async def test_router_add_decorator_async_operation_mode():
         "message": "async test",
         "async_operation_decorated": True,
     }
-
-
-@pytest.mark.asyncio
-async def test_router_add_decorator_async_view_mode():
-    """Test add_decorator on router with async operations in VIEW mode"""
-    api = HattoriAPI()
-    router = Router()
-
-    # Add decorator to router
-    router.add_decorator(async_view_decorator, mode="view")
-
-    @router.get("/test")
-    async def endpoint(request) -> MessageResult:
-        await asyncio.sleep(0)
-        return {"message": "async test"}
-
-    api.add_router("/", router)
-    client = TestAsyncClient(api)
-
-    response = await client.get("/test")
-    assert response.status_code == 200
-    assert response["X-Async-View-Decorator"] == "applied"
-    assert response.json() == {"message": "async test"}
 
 
 @pytest.mark.asyncio

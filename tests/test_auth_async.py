@@ -279,7 +279,7 @@ async def test_async_auth_returning_a_response_answers_with_it():
     reached = []
 
     async def refusing_auth(request):
-        return HttpResponseForbidden("go away")
+        return HttpResponseForbidden("go away", content_type="text/plain")
 
     api = HattoriAPI()
 

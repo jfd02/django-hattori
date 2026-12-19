@@ -24,7 +24,7 @@ class Bearer(HttpBearer):
         if token == "raised":
             raise AuthenticationError()
         if token == "raw":
-            return HttpResponse("raw failure", status=401)
+            return HttpResponse("raw failure", content_type="text/plain", status=401)
         if token == "explicit":
             return HttpResponse(
                 status=401,
@@ -152,7 +152,12 @@ async def test_custom_exception_handler_preserved(asynchronous):
     api = HattoriAPI(auth=Bearer())
 
     def handler(request, exc):
-        return HttpResponse("custom error", status=401, headers={"X-Error": "custom"})
+        return HttpResponse(
+            "custom error",
+            content_type="text/plain",
+            status=401,
+            headers={"X-Error": "custom"},
+        )
 
     async def async_handler(request, exc):
         return handler(request, exc)

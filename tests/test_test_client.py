@@ -301,7 +301,7 @@ def sync_view_async_stream(request) -> str:
         yield b"a"
         yield b"b"
 
-    return StreamingHttpResponse(chunks())
+    return StreamingHttpResponse(chunks(), content_type="text/plain")
 
 
 echo_client = TestClient(echo_router)
@@ -454,7 +454,9 @@ async def test_async_client_reads_a_sync_stream_an_async_view_returns_off_the_lo
 
     @router.get("/stream")
     async def stream(request) -> str:
-        return StreamingHttpResponse(chunk() for _ in range(2))
+        return StreamingHttpResponse(
+            (chunk() for _ in range(2)), content_type="text/plain"
+        )
 
     assert (await TestAsyncClient(router).get("/stream")).content == b"aa"
 
@@ -464,6 +466,6 @@ def test_sync_client_reads_a_sync_stream_an_async_view_returns():
 
     @router.get("/stream")
     async def stream(request) -> str:
-        return StreamingHttpResponse(iter([b"a", b"b"]))
+        return StreamingHttpResponse(iter([b"a", b"b"]), content_type="text/plain")
 
     assert TestClient(router).get("/stream").content == b"ab"

@@ -40,7 +40,7 @@ type TModels = list[type[ParamModel]]
 
 @dataclass
 class ParamBinding:
-    """How a view's parameters map to the request and back to public error paths."""
+    """How an endpoint's parameters map to the request and back to public error paths."""
 
     flatten_map: dict[str, tuple[str, ...]] = field(default_factory=dict)
     reverse_map: dict[tuple[str, ...], tuple[str, ...]] = field(default_factory=dict)
@@ -52,7 +52,7 @@ class ParamBinding:
     multipart_parts: dict[str, str] = field(default_factory=dict)
 
     def public_error_loc(self, loc: tuple[Any, ...]) -> tuple[Any, ...]:
-        """Report the path sent by the client, without the view's argument names."""
+        """Report the path sent by the client, without the endpoint's argument names."""
         if self.body_key and loc[:1] == (self.body_key,):
             return loc[1:]
         return self.reverse_map.get(loc, loc)

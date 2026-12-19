@@ -264,7 +264,7 @@ def test_async_only_context_requires_async_operation():
     def view(request) -> None:
         pytest.fail("No sync context")
 
-    with pytest.raises(ConfigError, match="async view"):
+    with pytest.raises(ConfigError, match="async endpoint"):
         TestClient(api).get("/")
 
 

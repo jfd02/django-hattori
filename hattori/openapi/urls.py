@@ -1,12 +1,22 @@
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
+from django.conf import settings
 from django.core.checks import CheckMessage, Error
+from django.http import Http404, HttpRequest, HttpResponse
+from django.http.response import HttpResponseBase
 from django.urls import URLPattern, URLResolver, get_resolver, path
 from django.urls.resolvers import RoutePattern
 
-from .views import default_home, get_schema_view
+from hattori.constants import NOT_SET
+from hattori.operation import (
+    Guard,
+    drop_stream_for_head,
+    rollback_atomic_requests,
+)
+from hattori.responses import JsonResponse
+from hattori.returns import DeclaredResponses
 
 if TYPE_CHECKING:
     from hattori import HattoriAPI  # pragma: no cover
@@ -18,10 +28,48 @@ def get_openapi_urls(api: HattoriAPI) -> list[Any]:
     if not api.openapi_url:
         return []
 
-    view = get_schema_view(api)
-    if api.docs_decorator:
-        view = api.docs_decorator(view)  # type: ignore
-    return [path(api.openapi_url.lstrip("/"), view, name="openapi-json")]
+    return [
+        path(api.openapi_url.lstrip("/"), _schema_callback(api), name="openapi-json")
+    ]
+
+
+def _api_root(request: HttpRequest, api: HattoriAPI, **kwargs: Any) -> HttpResponseBase:
+    """Answer requests for the mount point with an API 404."""
+    hint = ""
+    if settings.DEBUG and api.openapi_url:
+        url = f"{request.path}{api.openapi_url}".replace("//", "/")
+        hint = f"openapi_url = {url}"
+    response = api.on_exception(request, Http404(hint))
+    rollback_atomic_requests(request)
+    return drop_stream_for_head(request, response)
+
+
+def _schema_callback(api: HattoriAPI) -> Callable[..., HttpResponseBase]:
+    """Apply the API's checks to the schema unless docs_auth overrides them."""
+
+    def openapi_json(request: HttpRequest, **kwargs: Any) -> HttpResponse:
+        return JsonResponse(api.get_openapi_schema(path_params=kwargs))
+
+    if api.docs_auth is NOT_SET:
+        auth, permissions = api.auth, api.permissions
+    else:
+        auth, permissions = api.docs_auth, None
+    guard = Guard(
+        api,
+        auth=auth,
+        permissions=permissions,
+        responses=DeclaredResponses({200: type(None)}),
+    )
+    if not (guard.auth_callbacks or guard.permission_callbacks):
+        return openapi_json
+
+    def guarded(request: HttpRequest, **kwargs: Any) -> HttpResponseBase:
+        response = guard.guard_call(
+            request, kwargs, lambda: openapi_json(request, **kwargs)
+        )
+        return drop_stream_for_head(request, response)
+
+    return guarded
 
 
 class APIRoot(URLPattern):
@@ -30,7 +78,7 @@ class APIRoot(URLPattern):
     def __init__(self, api: HattoriAPI) -> None:
         super().__init__(
             RoutePattern("", name="api-root", is_endpoint=True),
-            partial(default_home, api=api),
+            partial(_api_root, api=api),
             name="api-root",
         )
         self.api = api

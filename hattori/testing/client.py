@@ -93,7 +93,7 @@ class HattoriClientBase:
                 request = self._build_request(method, path, data, request_params)
                 request.resolver_match = match
                 # Django's handler is bypassed here, so open the ATOMIC_REQUESTS
-                # transaction it would have run the view in.
+                # transaction it would have run the endpoint in.
                 func = BaseHandler().make_view_atomic(match.func)
                 return func, request, match.kwargs
         raise Exception(f'Cannot resolve "{path}"')
@@ -283,7 +283,7 @@ class TestClient(HattoriClientBase):
     ) -> HattoriTestResponse:
         response = func(request, **kwargs)
         if inspect.iscoroutine(response):
-            # An async view: run to its end, as Django does under WSGI.
+            # An async endpoint: run to its end, as Django does under WSGI.
             return self._on_an_event_loop(_await_and_read, response)
         if _streams_async(response):
             # A stream only an event loop can read.
@@ -301,7 +301,7 @@ class TestClient(HattoriClientBase):
             return finished
         close_unawaited(pending)
         raise RuntimeError(
-            "TestClient reached an async view or stream from inside a running "
+            "TestClient reached an async endpoint or stream from inside a running "
             "event loop. Use TestAsyncClient there and await the request."
         )
 
@@ -366,7 +366,7 @@ class TestAsyncClient(HattoriClientBase):
     ) -> HattoriTestResponse:
         if inspect.iscoroutinefunction(func):
             return await _await_and_read(func(request, **kwargs))
-        # A sync view: off the event loop, as Django runs it under ASGI.
+        # A sync endpoint: off the event loop, as Django runs it under ASGI.
         response = await sync_to_async(func, thread_sensitive=True)(request, **kwargs)
         return await _read(response)
 
@@ -376,7 +376,7 @@ def _streams_async(response: Any) -> bool:
 
 
 async def _await_and_read(pending: Awaitable[Any]) -> HattoriTestResponse:
-    """Run an async view to its end, and read its response to its end."""
+    """Run an async endpoint to its end, and read its response to its end."""
     return await _read(await pending)
 
 

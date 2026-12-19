@@ -184,6 +184,25 @@ The annotation is held to its word at runtime: returning a response it doesn't d
 - **422 errors** — validation error responses are added to the schema automatically
 - **OpenAPI schema** — fetch `/api/openapi.json` for the generated schema
 
+## Endpoints and responses
+
+An endpoint takes a request and validated arguments and returns data matching its return annotation. Hattori serializes the data as JSON by default. To set a header or cookie, declare a response parameter.
+
+```python
+from django.http import HttpResponse
+
+@api.get("/version")
+def version(request, response: HttpResponse) -> str:
+    response["Cache-Control"] = "no-store"
+    return api.version
+```
+
+For a raw response with a body, set its media type explicitly, for example `HttpResponse("ready", content_type="text/plain")`. Django defaults to `text/html` even for raw streams. Hattori rejects inline HTML, XHTML, template responses and deferred rendering. File attachments, JSONL, SSE and other non-HTML streams are supported.
+
+Apply a regular Python decorator below the route decorator, or use `router.add_decorator(fn)` or `api.add_decorator(fn)`. These decorators run after authentication, permission checks and input validation. They receive the endpoint's arguments and return its data. Use `functools.wraps` to preserve the signature and name.
+
+**Migration** — `@decorate_view` and `mode="view"` have been removed. Move access checks into auth or permissions. Put logic that needs the finished HTTP response in Django middleware. Schema extensions can read the endpoint callable from `operation.endpoint`. When registering an operation by keyword, use `endpoint=` in place of `view_func=`.
+
 ## Multi-variant auth errors
 
 The Quick Start's `BearerAuth` returns one failure type. For finer-grained errors — different reasons at different codes — model the failures as an enum and bind each variant to a typed response, the same way endpoints do:
@@ -284,11 +303,11 @@ class IsHouseholdAdmin(BasePermission):
 
 `check` returns `True` or `Allow(context_manager)` to allow the request, `False` or `None` to refuse it with a 403, or a response of its own such as a typed `Forbidden` or an `HttpResponse`. Any other value raises a `ConfigError`, even if it's truthy.
 
-`AuthedRequest` is annotation-only: the object your view actually receives is Django's own `WSGIRequest`/`ASGIRequest`, so don't use it with `isinstance`. Only operations with `auth=` set populate `auth` — annotating an unauthenticated view with it claims an attribute that won't be there.
+`AuthedRequest` is annotation-only: the object your endpoint receives is Django's own `WSGIRequest`/`ASGIRequest`, so don't use it with `isinstance`. Only operations with `auth=` set populate `auth` — annotating an unauthenticated endpoint with it claims an attribute that won't be there.
 
 ## Permission contexts
 
-Return `Allow` with a fresh context manager to make the authorized household available to code called by the view. For example, a service such as `tags_for_current_household()` can read `current_household.get()` without taking the request as an argument.
+Return `Allow` with a fresh context manager to make the authorized household available to code called by the endpoint. For example, a service such as `tags_for_current_household()` can read `current_household.get()` without taking the request as an argument.
 
 ```python
 from contextlib import contextmanager
@@ -315,17 +334,17 @@ def list_tags(request, household_id: str) -> list[Tag]:
     return tags_for_current_household()
 ```
 
-Hattori waits for **every permission to pass** before entering any context. Keep setup inside the context manager so a later denial skips it. Contexts enter in permission order, cover input validation, the view and response rendering, then exit in reverse order. If setup or the operation raises, the entered contexts unwind before Hattori handles the exception.
+Hattori waits for **every permission to pass** before entering any context. Keep setup inside the context manager so a later denial skips it. Contexts enter in permission order, cover input validation, the endpoint and response serialization, then exit in reverse order. If setup or the operation raises, the entered contexts unwind before Hattori handles the exception.
 
-Async views accept async context managers and nonblocking sync ones. Both run in the view's task. Sync views require sync context managers.
+Async endpoints accept async context managers and nonblocking sync ones. Both run in the endpoint's task. Sync endpoints require sync context managers.
 
 Keep setup lazy. In particular, `Allow(current_household.set(household_id))` would set the value during the check itself, before later permissions can deny the request. Use a context manager like `household_context` above.
 
 With Django's `ATOMIC_REQUESTS`, a returned typed error marks the request for rollback after the contexts exit. Cleanup can still use the database, and the rollback includes writes made during permission checks.
 
-Return data matching the endpoint's response type. Hattori serializes it while the permission context is active. If a response defers rendering until after the operation, Hattori raises `ConfigError`.
+Return data matching the endpoint's response type. Hattori serializes it while the permission context is active.
 
-**Streaming responses are incompatible with `Allow`.** Django consumes the body after the operation returns. Hattori raises `ConfigError` before calling a declared JSONL or SSE view if any permission grants a context. It also rejects a directly returned `StreamingHttpResponse`. For streams, use a permission that returns `True` on success and scope any household-specific work inside the iterator.
+**Streaming responses are incompatible with `Allow`.** Django consumes the body after the operation returns. Hattori raises `ConfigError` before calling a declared JSONL or SSE endpoint if any permission grants a context. It also rejects a directly returned `StreamingHttpResponse`. For streams, use a permission that returns `True` on success and scope any household-specific work inside the iterator.
 
 ## OpenAPI schema
 
@@ -340,7 +359,7 @@ api = HattoriAPI(auth=BearerAuth(), docs_auth=django_auth)  # logged-in users
 api = HattoriAPI(auth=BearerAuth(), docs_auth=None)         # everyone
 ```
 
-`docs_decorator=` wraps the schema view and runs before the access checks.
+If you used `docs_decorator=`, migrate its access checks to `docs_auth=` before upgrading. Hattori no longer accepts the decorator argument.
 
 **Upgrading from the built-in UI** — Hattori no longer registers `/docs` or needs a Django template engine. Remove imports of `Swagger` and `Redoc`, the `docs=` argument, and any custom `docs_url` path. Existing `docs_url=None` settings are harmless. To keep an interactive UI, point a separate viewer at the schema endpoint.
 
@@ -556,7 +575,7 @@ Every error the API answers on your behalf is an `HttpError` too, so it takes th
 | A JSON body sent as anything but JSON | 415 |
 | The API's root URL | 404 |
 
-This holds wherever the exception is raised: the endpoint, its auth or permissions, or a view decorator around it. The Django exception is the `__cause__` of the `HttpError` your handler receives, and a handler registered for the Django exception itself takes precedence. A handler written as a plain function runs in a sync thread, so it can use the ORM even for an `async` endpoint; one written as `async def` is awaited, on the request's event loop where it has one. A handler has to return a response: one that returns anything else raises a `ConfigError`, so a handler that forgets its `return` can't turn a 401 or 403 into a request that goes through.
+This holds wherever the exception is raised: the endpoint, its auth or permissions, or an operation decorator around it. The Django exception is the `__cause__` of the `HttpError` your handler receives, and a handler registered for the Django exception itself takes precedence. A handler written as a plain function runs in a sync thread, so it can use the ORM even for an `async` endpoint; one written as `async def` is awaited, on the request's event loop where it has one. A handler has to return a response: one that returns anything else raises a `ConfigError`, so a handler that forgets its `return` can't turn a 401 or 403 into a request that goes through.
 
 A `GET` route also answers `HEAD`: the endpoint runs and the body is not sent. A streaming route is the exception. Every path answers `OPTIONS` with its `Allow` header, without running auth or the endpoint. Declare either operation yourself to replace that.
 
@@ -606,7 +625,7 @@ endpoints.
 
 It does not keep a forged request off the rest: an endpoint that takes a form,
 or no body, or a JSON body it can do without. That is what CSRF checks are for. Every
-hattori view is exempt from Django's CSRF middleware, because an API that
+Hattori endpoint is exempt from Django's CSRF middleware, because an API that
 authenticates by header gives a forged request nothing to ride on. Auth that
 reads a cookie does, so the cookie auth hattori ships checks the token itself:
 
@@ -793,7 +812,7 @@ search statistics for both the model properties and HTTP tests.
 pytest-django's temporary local HTTP server, including middleware and URL routing.
 It reads the served OpenAPI document and generates valid and invalid requests for JSON bodies,
 discriminated unions, path and query parameters, CSV and repeated arrays, forms,
-uploads, typed errors, and async views. Checks cover server errors, documented
+uploads, typed errors, and async endpoints. Checks cover server errors, documented
 statuses, content types, response schemas, valid-input acceptance, and invalid-input
 rejection. This suite is also included in `make test-openapi` and normal CI runs;
 it starts and stops its own server and needs no external database. Django's request
