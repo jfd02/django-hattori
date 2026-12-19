@@ -87,10 +87,14 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args: Any, **options: Any) -> None:
+        # call_command() can supply values without going through argparse.
+        include_internal = options["include_internal"]
+        if not isinstance(include_internal, bool):
+            raise CommandError("include_internal must be a boolean.")
         api = self._get_api_instance(options["api"])
         schema = (
             api.get_openapi_schema(include_internal=True)
-            if options["include_internal"]
+            if include_internal
             else api.get_openapi_schema()
         )
         result = json_dumps(schema)

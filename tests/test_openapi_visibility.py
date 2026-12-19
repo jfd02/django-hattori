@@ -5,6 +5,7 @@ from io import StringIO
 
 import pytest
 from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.test import Client
 from django.urls import path
 
@@ -12,6 +13,7 @@ from hattori import HattoriAPI, Query, Router, Schema
 from hattori.errors import ConfigError
 from hattori.openapi import get_schema
 from hattori.openapi.schema import OpenAPISchema
+from hattori.router import RouterMount
 from hattori.security import APIKeyHeader
 from hattori.testing import TestClient
 
@@ -91,6 +93,34 @@ def test_schema_extensions_only_receive_selected_operations(api, internal):
     assert calls == ([["GET", "POST"]] if internal else [["GET"]])
 
 
+@pytest.mark.parametrize("internal_first", [False, True])
+def test_extra_tags_are_local_to_one_operation_in_one_export(internal_first):
+    api = HattoriAPI()
+    router = Router(tags=["group"])
+
+    @router.get("/profile", openapi_extra={"tags": ["profile"]})
+    def profile(request) -> str:
+        return "profile"
+
+    @router.get(
+        "/app", schema_visibility="internal", openapi_extra={"tags": ["app-only"]}
+    )
+    def app(request) -> str:
+        return "app"
+
+    api.add_router("", router)
+    client = TestClient(api)
+    if not internal_first:
+        client.get("/openapi.json")
+    full = api.get_openapi_schema(path_prefix="", include_internal=True)
+    public = client.get("/openapi.json").json()
+
+    assert public["paths"]["/api/profile"]["get"]["tags"] == ["group", "profile"]
+    assert full["paths"]["/profile"]["get"]["tags"] == ["group", "profile"]
+    assert full["paths"]["/app"]["get"]["tags"] == ["group", "app-only"]
+    assert api._get_bound_routers()[-1].tags == ["group"]
+
+
 def test_concurrent_exports_keep_separate_caches(api):
     def export(internal):
         return api.get_openapi_schema(path_prefix="", include_internal=internal)
@@ -132,6 +162,67 @@ def test_management_command_exports_internal_only_on_request(api, internal, sett
     flags = ["--include-internal"] if internal else []
     call_command("export_openapi_schema", *flags, stdout=out)
     assert_visibility(json.loads(out.getvalue()), internal, "/api")
+
+
+@pytest.mark.parametrize("invalid", ["false", "true", 1, 0, None])
+def test_command_rejects_non_boolean_include_internal(api, settings, invalid):
+    settings.ROOT_URLCONF = (path("api/", api.urls),)
+    out = StringIO()
+    with pytest.raises(CommandError, match="include_internal"):
+        call_command("export_openapi_schema", include_internal=invalid, stdout=out)
+    assert out.getvalue() == ""
+
+
+@pytest.mark.parametrize("visibility", ["internal", "hidden"])
+@pytest.mark.parametrize("source", ["router", "mount", "parent"])
+def test_custom_mount_respects_visibility(visibility, source):
+    class CustomRouter(Router):
+        def build_routers(self, prefix, *args, **kwargs):
+            return [RouterMount(self, prefix)]
+
+    api = HattoriAPI()
+    router = CustomRouter(
+        schema_visibility=visibility if source == "router" else "public"
+    )
+
+    @router.get("/ping")
+    def ping(request) -> str:
+        return "ok"
+
+    parent = Router(schema_visibility=visibility if source == "parent" else "public")
+    parent.add_router(
+        "/custom",
+        router,
+        schema_visibility=visibility if source == "mount" else "public",
+    )
+    api.add_router("", parent)
+    assert not api.get_openapi_schema(path_prefix="")["paths"]
+    full = api.get_openapi_schema(path_prefix="", include_internal=True)
+    assert ("/custom/ping" in full["paths"]) is (visibility == "internal")
+    assert TestClient(api).get("/custom/ping").json() == "ok"
+
+
+def test_custom_builder_can_reuse_a_mount_across_apis():
+    class CustomRouter(Router):
+        def build_routers(self, prefix, *args, **kwargs):
+            return [shared]
+
+    router = CustomRouter()
+    shared = RouterMount(router, "/shared", url_name_prefix="child")
+
+    @router.get("/ping")
+    def ping(request) -> str:
+        return "ok"
+
+    internal = HattoriAPI()
+    internal.add_router(
+        "/shared", router, schema_visibility="internal", url_name_prefix="app"
+    )
+    assert not internal.get_openapi_schema(path_prefix="")["paths"]
+    public = HattoriAPI()
+    public.add_router("/shared", router)
+    assert "/shared/ping" in public.get_openapi_schema(path_prefix="")["paths"]
+    assert shared.url_name_prefix == "child"
 
 
 def test_reused_router_respects_the_most_restrictive_visibility_on_each_mount():

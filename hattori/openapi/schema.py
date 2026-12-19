@@ -328,7 +328,9 @@ class OpenAPISchema(dict):
             result["description"] = operation.description
 
         if operation.tags:
-            result["tags"] = operation.tags
+            # openapi_extra extends lists in place. Inherited tags can be shared
+            # by several operations and both schema exports.
+            result["tags"] = list(operation.tags)
 
         if operation.deprecated:
             result["deprecated"] = operation.deprecated

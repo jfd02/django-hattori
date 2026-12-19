@@ -394,7 +394,7 @@ app_schema = api.get_openapi_schema(include_internal=True)
 
 The most restrictive setting wins across an operation, its routers and their mounts. Use `Router(schema_visibility="internal")` to keep a whole group internal wherever it is mounted. Use a mount setting to restrict only that copy of a reused router. Hattori skips omitted operations before collecting request models, response models and authentication schemes.
 
-The HTTP endpoint always serves the default schema. Query parameters cannot select the internal export. For client generation, use the Python call above or run `python manage.py export_openapi_schema --include-internal`.
+The HTTP endpoint always serves the default schema. Query parameters cannot select the internal export. For client generation, use the Python call above or run `python manage.py export_openapi_schema --include-internal`. When using Django’s `call_command()`, pass a boolean for `include_internal`. Strings such as `"false"` raise `CommandError`.
 
 **Visibility only affects documentation.** All routes remain callable and still need their own authentication and permissions. If you previously filtered by `operation.view_func.__name__`, move the visibility setting onto the operation or router and remove the name filter.
 
@@ -415,6 +415,10 @@ urlpatterns = [
 ```
 
 Two APIs that share a namespace fail Django's system check (`hattori.E001`), and schema generation raises `ConfigError` for both APIs.
+
+### URL names for nested routers
+
+When mounting the same router more than once, supply a distinct `url_name_prefix` for each mount. Hattori joins nested prefixes from the outermost router inward. For example, a parent prefix of `v1` and a child prefix of `orders` give the endpoint `list_items` the URL name `v1_orders_list_items`. Update any `reverse()` calls that previously used only the parent prefix. Explicit `url_name=` values stay unchanged and must be unique within the API.
 
 ## Naming a schema in the spec
 

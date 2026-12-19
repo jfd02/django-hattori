@@ -10,6 +10,7 @@ These tests verify that:
 """
 
 import pytest
+from django.urls import path, reverse
 
 from hattori import HattoriAPI, Router, Schema
 from hattori.constants import NOT_SET
@@ -231,6 +232,26 @@ class TestNestedRouterMountIsolation:
 
         assert "one_list_items" in names
         assert "two_list_items" in names
+
+    def test_nested_prefixes_compose_when_parent_and_child_are_reused(self, settings):
+        api = HattoriAPI(urls_namespace="nested")
+        parent = Router()
+        child = Router()
+
+        @child.get("/items")
+        def list_items(request) -> list[int]:
+            return []
+
+        parent.add_router("/one", child, url_name_prefix="one")
+        parent.add_router("/two", child, url_name_prefix="two")
+        api.add_router("/v1", parent, url_name_prefix="v1")
+        api.add_router("/v2", parent, url_name_prefix="v2")
+        settings.ROOT_URLCONF = (path("api/", api.urls),)
+
+        for version in ("v1", "v2"):
+            for group in ("one", "two"):
+                name = f"nested:{version}_{group}_list_items"
+                assert reverse(name) == f"/api/{version}/{group}/items"
 
     def test_duplicate_url_names_raise_during_url_generation(self):
         api = HattoriAPI(urls_namespace="duplicate-names")

@@ -57,6 +57,12 @@ class RouterMount:
     inherited_tags: list[str] | None = None
     schema_visibility: SchemaVisibility = "public"
 
+    @property
+    def effective_schema_visibility(self) -> SchemaVisibility:
+        return _resolve_schema_visibility(
+            self.template.schema_visibility, self.schema_visibility
+        )
+
     # Effective auth/permissions priority:
     # 1. mount override (from the add_router auth/permissions params on this mount)
     # 2. template's own settings (set on the Router itself)
@@ -110,6 +116,9 @@ class _RouterRegistration:
         inherited_permissions: Any = NOT_SET,
         inherited_visibility: SchemaVisibility = "public",
     ) -> list[RouterMount]:
+        visibility = _resolve_schema_visibility(
+            inherited_visibility, self.schema_visibility, self.router.schema_visibility
+        )
         mounts = self.router.build_routers(
             path,
             inherited_decorators,
@@ -119,14 +128,26 @@ class _RouterRegistration:
             mount_auth=self.auth,
             mount_permissions=self.permissions,
             mount_tags=self.tags,
-            mount_visibility=_resolve_schema_visibility(
-                inherited_visibility, self.schema_visibility
-            ),
+            mount_visibility=visibility,
         )
-        if self.url_name_prefix is not None:
-            for mount in mounts:
-                mount.url_name_prefix = self.url_name_prefix
-        return mounts
+        if visibility == "public" and not self.url_name_prefix:
+            return mounts
+
+        # Custom builders may reuse mounts or omit the parent settings. Apply
+        # this registration to a copy so other registrations remain independent.
+        return [
+            replace(
+                mount,
+                schema_visibility=_resolve_schema_visibility(
+                    visibility, mount.schema_visibility
+                ),
+                url_name_prefix="_".join(
+                    filter(None, (self.url_name_prefix, mount.url_name_prefix))
+                )
+                or None,
+            )
+            for mount in mounts
+        ]
 
 
 def _register_router(
@@ -183,6 +204,7 @@ class BoundRouter:
         self.permissions = mount.effective_permissions
 
         self.tags = mount.effective_tags
+        self.schema_visibility = mount.effective_schema_visibility
 
         # Clone operations and apply decorators
         self.path_operations: dict[str, PathOperations] = {}
@@ -201,7 +223,7 @@ class BoundRouter:
                 # Bind to API
                 operation.api = self.api
                 operation.schema_visibility = _resolve_schema_visibility(
-                    self.mount.schema_visibility, operation.schema_visibility
+                    self.schema_visibility, operation.schema_visibility
                 )
 
                 auth_or_perms_changed = False
@@ -540,9 +562,7 @@ class Router(_HTTPMethodDecorators):
             auth=mount_auth,
             permissions=mount_permissions,
             tags=mount_tags,
-            schema_visibility=_resolve_schema_visibility(
-                mount_visibility, self.schema_visibility
-            ),
+            schema_visibility=mount_visibility,
             inherited_decorators=list(inherited_decorators),
             inherited_auth=inherited_auth,
             inherited_permissions=inherited_permissions,
@@ -558,6 +578,7 @@ class Router(_HTTPMethodDecorators):
         child_auth = mount.effective_auth
         child_permissions = mount.effective_permissions
         child_tags = mount.effective_tags
+        child_visibility = mount.effective_schema_visibility
 
         # Build mounts for child routers
         child_mounts: list[RouterMount] = []
@@ -572,7 +593,7 @@ class Router(_HTTPMethodDecorators):
                     inherited_auth=child_auth,
                     inherited_tags=child_tags,
                     inherited_permissions=child_permissions,
-                    inherited_visibility=mount.schema_visibility,
+                    inherited_visibility=child_visibility,
                 )
             )
 
