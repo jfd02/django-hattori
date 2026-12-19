@@ -1,6 +1,7 @@
 import collections.abc
 import re
 from collections.abc import Callable
+from copy import copy
 from dataclasses import dataclass, field, replace
 from typing import (
     TYPE_CHECKING,
@@ -128,26 +129,27 @@ class _RouterRegistration:
             mount_auth=self.auth,
             mount_permissions=self.permissions,
             mount_tags=self.tags,
-            mount_visibility=visibility,
         )
         if visibility == "public" and not self.url_name_prefix:
             return mounts
 
-        # Custom builders may reuse mounts or omit the parent settings. Apply
-        # this registration to a copy so other registrations remain independent.
-        return [
-            replace(
-                mount,
-                schema_visibility=_resolve_schema_visibility(
-                    visibility, mount.schema_visibility
-                ),
-                url_name_prefix="_".join(
-                    filter(None, (self.url_name_prefix, mount.url_name_prefix))
-                )
-                or None,
+        # Apply registration settings to the entire subtree after the builder
+        # returns. A builder can reuse mounts or require custom constructor
+        # arguments, so copy each mount without reconstructing it.
+        registered = []
+        for mount in mounts:
+            bound = copy(mount)
+            bound.schema_visibility = _resolve_schema_visibility(
+                visibility, mount.schema_visibility
             )
-            for mount in mounts
-        ]
+            if self.url_name_prefix:
+                bound.url_name_prefix = (
+                    f"{self.url_name_prefix}_{mount.url_name_prefix}"
+                    if mount.url_name_prefix
+                    else self.url_name_prefix
+                )
+            registered.append(bound)
+        return registered
 
 
 def _register_router(
@@ -529,13 +531,14 @@ class Router(_HTTPMethodDecorators):
         mount_auth: Any = NOT_SET,
         mount_permissions: Any = NOT_SET,
         mount_tags: list[str] | None = None,
-        mount_visibility: SchemaVisibility = "public",
     ) -> list[RouterMount]:
         """
         Build mount configurations for this router and all child routers.
 
         This method does NOT mutate any router state - it returns a list of
         RouterMount objects that describe how to bind routers to an API.
+        Hattori applies the registration's schema visibility and URL name
+        prefix to the returned mounts, including those from custom builders.
 
         Args:
             prefix: The URL prefix for this router
@@ -547,7 +550,6 @@ class Router(_HTTPMethodDecorators):
             mount_permissions: Permissions override from the add_router() call
                 for this mount
             mount_tags: Tags override from the add_router() call for this mount
-            mount_visibility: Schema visibility allowed by this mount and its parents
 
         Returns:
             List of RouterMount configurations for this router and all descendants
@@ -562,7 +564,6 @@ class Router(_HTTPMethodDecorators):
             auth=mount_auth,
             permissions=mount_permissions,
             tags=mount_tags,
-            schema_visibility=mount_visibility,
             inherited_decorators=list(inherited_decorators),
             inherited_auth=inherited_auth,
             inherited_permissions=inherited_permissions,

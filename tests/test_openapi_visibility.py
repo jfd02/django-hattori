@@ -10,6 +10,7 @@ from django.test import Client
 from django.urls import path
 
 from hattori import HattoriAPI, Query, Router, Schema
+from hattori.constants import NOT_SET
 from hattori.errors import ConfigError
 from hattori.openapi import get_schema
 from hattori.openapi.schema import OpenAPISchema
@@ -202,13 +203,62 @@ def test_custom_mount_respects_visibility(visibility, source):
     assert TestClient(api).get("/custom/ping").json() == "ok"
 
 
+@pytest.mark.parametrize("visibility", ["public", "internal", "hidden"])
+def test_custom_builder_with_explicit_signature_keeps_nested_visibility(visibility):
+    class CustomRouter(Router):
+        def build_routers(
+            self,
+            prefix,
+            inherited_decorators=None,
+            inherited_auth=NOT_SET,
+            inherited_tags=None,
+            inherited_permissions=NOT_SET,
+            *,
+            mount_auth=NOT_SET,
+            mount_permissions=NOT_SET,
+            mount_tags=None,
+        ):
+            return super().build_routers(
+                prefix,
+                inherited_decorators,
+                inherited_auth,
+                inherited_tags,
+                inherited_permissions,
+                mount_auth=mount_auth,
+                mount_permissions=mount_permissions,
+                mount_tags=mount_tags,
+            )
+
+    api = HattoriAPI()
+    parent = CustomRouter()
+    child = CustomRouter()
+
+    @child.get("/ping")
+    def ping(request) -> str:
+        return "ok"
+
+    parent.add_router("/child", child, url_name_prefix="child")
+    api.add_router("/parent", parent, schema_visibility=visibility)
+    url = "/parent/child/ping"
+    assert TestClient(api).get(url).json() == "ok"
+    public = api.get_openapi_schema(path_prefix="")
+    full = api.get_openapi_schema(path_prefix="", include_internal=True)
+    assert (url in public["paths"]) is (visibility == "public")
+    assert (url in full["paths"]) is (visibility != "hidden")
+
+
 def test_custom_builder_can_reuse_a_mount_across_apis():
+    class CustomMount(RouterMount):
+        def __init__(self, router, prefix, marker):
+            super().__init__(router, prefix, url_name_prefix="child")
+            self.marker = marker
+
     class CustomRouter(Router):
         def build_routers(self, prefix, *args, **kwargs):
             return [shared]
 
     router = CustomRouter()
-    shared = RouterMount(router, "/shared", url_name_prefix="child")
+    shared = CustomMount(router, "/shared", object())
 
     @router.get("/ping")
     def ping(request) -> str:
@@ -219,6 +269,12 @@ def test_custom_builder_can_reuse_a_mount_across_apis():
         "/shared", router, schema_visibility="internal", url_name_prefix="app"
     )
     assert not internal.get_openapi_schema(path_prefix="")["paths"]
+    bound = internal._get_bound_routers()[-1].mount
+    assert isinstance(bound, CustomMount)
+    assert bound is not shared
+    assert bound.marker is shared.marker
+    assert bound.url_name_prefix == "app_child"
+    assert bound.effective_schema_visibility == "internal"
     public = HattoriAPI()
     public.add_router("/shared", router)
     assert "/shared/ping" in public.get_openapi_schema(path_prefix="")["paths"]
