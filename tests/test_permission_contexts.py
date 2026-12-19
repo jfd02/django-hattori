@@ -1,14 +1,14 @@
 """Contexts granted by permissions belong to one authorized operation."""
 
 import asyncio
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 
 import pytest
-from django.http import HttpResponse
+from django.http import HttpResponse, StreamingHttpResponse
 from pydantic import field_serializer
 
-from hattori import Allow, ApiError, BasePermission, HattoriAPI, Schema
+from hattori import JSONL, SSE, Allow, ApiError, BasePermission, HattoriAPI, Schema
 from hattori.errors import ConfigError, HttpError
 from hattori.testing import TestAsyncClient, TestClient
 
@@ -270,3 +270,131 @@ def test_suppressing_an_exception_cannot_allow_a_request_to_continue():
 
     with pytest.raises(ConfigError, match="suppress"):
         TestClient(api).get("/")
+
+
+@pytest.mark.parametrize("fail_at", ["enter", "exit"])
+def test_docs_context_errors_reach_handlers_once(fail_at):
+    @contextmanager
+    def scope():
+        if fail_at == "enter":
+            raise HttpError(403, "enter")
+        yield
+        raise HttpError(403, "exit")
+
+    api = HattoriAPI(permissions=[Scoped(scope)])
+    handled = []
+
+    @api.exception_handler(HttpError)
+    def answer(request, exc):
+        handled.append(str(exc))
+        return HttpResponse(status=exc.status_code)
+
+    client = TestClient(api)
+    for url in ("/docs", "/openapi.json"):
+        assert client.get(url).status_code == 403
+    assert handled == [fail_at, fail_at]
+
+
+def test_scoped_stream_is_rejected_before_priming():
+    household = ContextVar("household", default=None)
+
+    @contextmanager
+    def scope():
+        with household.set("tenant"):
+            yield
+
+    api = HattoriAPI(permissions=[Scoped(scope)])
+    started = []
+
+    @api.get("/")
+    def stream(request) -> JSONL[str]:
+        started.append(True)
+        with household.set("inner"):
+            yield household.get()
+            yield household.get()
+
+    with pytest.raises(ConfigError, match="streaming"):
+        TestClient(api).get("/")
+    assert started == []
+    assert household.get() is None
+
+
+@pytest.mark.asyncio
+async def test_scoped_async_stream_is_rejected_before_priming():
+    api = HattoriAPI(permissions=[Scoped(nullcontext)])
+
+    @api.get("/")
+    async def stream(request) -> SSE[str]:
+        pytest.fail("Scoped stream started")
+        yield "item"
+
+    with pytest.raises(ConfigError, match="streaming"):
+        await TestAsyncClient(api).get("/")
+
+
+def test_scoped_raw_stream_is_closed_without_reading():
+    events = []
+
+    class Body:
+        def __iter__(self):
+            pytest.fail("Scoped stream consumed")
+            yield b"item"
+
+        def close(self):
+            events.append("close")
+
+    api = HattoriAPI(permissions=[Scoped(nullcontext)])
+
+    @api.get("/")
+    def view(request) -> str:
+        return StreamingHttpResponse(Body())
+
+    with pytest.raises(ConfigError, match="streaming"):
+        TestClient(api).get("/")
+    assert events == ["close"]
+
+
+@pytest.mark.asyncio
+async def test_scoped_raw_async_stream_is_closed_without_reading():
+    events = []
+    task = asyncio.current_task()
+
+    class Body:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            pytest.fail("Scoped stream consumed")
+
+        async def aclose(self):
+            events.append(asyncio.current_task())
+
+    api = HattoriAPI(permissions=[Scoped(nullcontext)])
+
+    @api.get("/")
+    async def view(request) -> str:
+        return StreamingHttpResponse(Body())
+
+    with pytest.raises(ConfigError, match="streaming"):
+        await TestAsyncClient(api).get("/")
+    assert events == [task]
+
+
+def test_stream_restriction_depends_on_grant_for_this_request():
+    class Permission(BasePermission):
+        def check(self, request, mode) -> bool | Allow:
+            if mode == "scoped":
+                return Allow(nullcontext())
+            return mode == "public"
+
+    api = HattoriAPI(permissions=[Permission()])
+
+    @api.get("/{mode}")
+    def view(request, mode: str) -> JSONL[str]:
+        yield mode
+
+    client = TestClient(api)
+    with pytest.raises(ConfigError, match="streaming"):
+        client.get("/scoped")
+    assert client.get("/denied").status_code == 403
+    assert client.get("/public").content == b'"public"\n'

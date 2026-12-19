@@ -10,6 +10,7 @@ from contextlib import (
     asynccontextmanager,
     contextmanager,
     nullcontext,
+    suppress,
 )
 from dataclasses import dataclass, replace
 from functools import partial
@@ -117,6 +118,48 @@ def rollback_atomic_requests(request: HttpRequest) -> None:
             and db.in_atomic_block
         ):
             transaction.set_rollback(True, using=db.alias)
+
+
+def _rollback_returned_error(request: HttpRequest, result: Any) -> None:
+    # Mark the request transaction only after permission contexts have exited.
+    # Otherwise a nested savepoint can consume the rollback or a cleanup query
+    # can run against a transaction already marked as broken.
+    if isinstance(result, APIReturn) and type(result).code >= 400:
+        rollback_atomic_requests(request)
+
+
+_SCOPED_STREAM_ERROR = "Allow contexts cannot be used with streaming responses."
+
+
+def _close_stream_resources(response: StreamingHttpResponse) -> None:
+    # Django exposes no body-only close. Calling response.close() here would
+    # send request_finished before the request transaction has ended.
+    closers = getattr(response, "_resource_closers", [])
+    for close in closers:
+        with suppress(Exception):
+            close()
+    closers.clear()
+    response.closed = True
+
+
+async def _areject_scoped_stream(response: StreamingHttpResponse) -> None:
+    # Django's closers only cover synchronous close(). Run aclose() in the
+    # view's task so it can reset any ContextVar tokens the iterator holds.
+    if response.is_async:
+        aclose = getattr(getattr(response, "_iterator", None), "aclose", None)
+        if aclose is not None:
+            with suppress(Exception):
+                await aclose()
+    await sync_to_async(_close_stream_resources)(response)
+    raise ConfigError(_SCOPED_STREAM_ERROR)
+
+
+def _reject_scoped_stream(response: StreamingHttpResponse) -> None:
+    if response.is_async:
+        async_to_sync(_areject_scoped_stream)(response)
+    else:
+        _close_stream_resources(response)
+        raise ConfigError(_SCOPED_STREAM_ERROR)
 
 
 def drop_stream_for_head(
@@ -542,26 +585,28 @@ class Guard:
     def refuse(
         self, request: HttpRequest, path_params: dict[str, Any]
     ) -> HttpResponseBase | None:
-        """Check access alone. Use authorize to keep contexts open around a view."""
-        with self.authorize(request, path_params) as denied:
-            return denied
+        """Check access alone. Use guard_view to keep contexts open around a view."""
+        return self.guard_view(request, path_params, lambda: None)
 
-    @contextmanager
-    def authorize(
-        self, request: HttpRequest, path_params: dict[str, Any]
-    ) -> Iterator[HttpResponseBase | None]:
-        """Yield a refusal, or keep the permission contexts open for the caller."""
+    def guard_view[T](
+        self, request: HttpRequest, path_params: dict[str, Any], view: Callable[[], T]
+    ) -> HttpResponseBase | T:
+        """Run a non-operation view under the same checks as an endpoint."""
         try:
             outcome = self._run_checks(
                 request, self.api.create_temporal_response(request), path_params
             )
+            if isinstance(outcome, HttpResponseBase):
+                return self._with_auth_challenge(outcome)
+            if outcome:
+                with _permission_contexts(outcome):
+                    response = view()
+                    if isinstance(response, StreamingHttpResponse):
+                        _reject_scoped_stream(response)
+                    return response
         except Exception as exc:
-            outcome = self._escaped_exception(request, exc)
-        if isinstance(outcome, HttpResponseBase):
-            yield self._with_auth_challenge(outcome)
-            return
-        with _permission_contexts(outcome):
-            yield None
+            return self._with_auth_challenge(self._escaped_exception(request, exc))
+        return view()
 
     def _with_auth_challenge(self, response: HttpResponseBase) -> HttpResponseBase:
         if (
@@ -654,7 +699,9 @@ class Guard:
     ) -> HttpResponseBase:
         if isinstance(failure, _Refused):
             return self._on_exception(request, failure.exception())
-        return self._result_to_response(request, failure, temporal_response)
+        response = self._result_to_response(request, failure, temporal_response)
+        _rollback_returned_error(request, failure)
+        return response
 
     def _escaped_exception(self, request: HttpRequest, exc: Exception) -> HttpResponse:
         """Answer an exception that got out of the checks or of ``run``.
@@ -686,9 +733,6 @@ class Guard:
         status: int
         if isinstance(result, APIReturn):
             status = type(result).code
-            if status >= 400:
-                # A returned error fails the request just as a raised one does.
-                rollback_atomic_requests(request)
             # The return annotation is the contract: a status it does not
             # declare is not answered with the schema of a neighbouring one.
             if status not in self.response_models:
@@ -967,10 +1011,16 @@ class Operation(Guard):
             return outcome
         try:
             with _permission_contexts(outcome) if outcome else nullcontext():
-                result = self._call_view(request, kw, temporal_response)
-                return self._render_result(
+                result = self._call_view(
+                    request, kw, temporal_response, scoped=bool(outcome)
+                )
+                response = self._render_result(
                     request, result, temporal_response, self._stream_response
                 )
+                if outcome and isinstance(response, StreamingHttpResponse):
+                    _reject_scoped_stream(response)
+            _rollback_returned_error(request, result)
+            return response
         except Exception as e:
             self._add_wraps_hint(e)
             return self._on_exception(request, e)
@@ -986,7 +1036,13 @@ class Operation(Guard):
         request: HttpRequest,
         path_params: dict[str, Any],
         temporal_response: HttpResponse,
+        *,
+        scoped: bool,
     ) -> Any:
+        # Priming under a grant and resuming outside it can restore an expired
+        # ContextVar token when a generator unwinds its own nested context.
+        if scoped and self.stream_format:
+            raise ConfigError(_SCOPED_STREAM_ERROR)
         values = self._get_values(request, path_params, temporal_response)
         if self._stream_status is not None:
             # The view can override the stream's declared status before yielding.
@@ -1059,7 +1115,11 @@ class Operation(Guard):
             if isinstance(stop.value, (APIReturn, HttpResponseBase)):
                 # A generator that returned one before its first yield. After
                 # that the headers are out, and a returned value has no way out.
-                return self._result_to_response(request, stop.value, temporal_response)
+                response = self._result_to_response(
+                    request, stop.value, temporal_response
+                )
+                _rollback_returned_error(request, stop.value)
+                return response
             first_item = _NO_FIRST_ITEM
 
         encode = self._stream_encoder(request, temporal_response)
@@ -1112,16 +1172,21 @@ class AsyncOperation(Operation):
             async with (
                 _async_permission_contexts(outcome) if outcome else nullcontext()
             ):
-                result = self._call_view(request, kw, temporal_response)
+                result = self._call_view(
+                    request, kw, temporal_response, scoped=bool(outcome)
+                )
                 # A streaming view can be an async generator or a coroutine returning one.
                 if not self.stream_format or inspect.isawaitable(result):
                     result = await result
                 response = self._render_result(
                     request, result, temporal_response, self._async_stream_response
                 )
-                if isinstance(response, HttpResponseBase):
-                    return response
-                return await response
+                if not isinstance(response, HttpResponseBase):
+                    response = await response
+                if outcome and isinstance(response, StreamingHttpResponse):
+                    await _areject_scoped_stream(response)
+            _rollback_returned_error(request, result)
+            return response
         except Exception as e:
             self._add_wraps_hint(e)
             return await self._aon_exception(request, e)

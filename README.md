@@ -319,7 +319,9 @@ Hattori waits for **every permission to pass** before entering any context. Keep
 
 Async views accept async context managers and nonblocking sync ones. Both run in the view's task. Sync views require sync context managers.
 
-For streaming responses, the context ends when Hattori returns the response to Django. Hattori primes a declared stream inside the context, but Django consumes the remaining items outside it. Give deferred work its own context if it needs one.
+With Django's `ATOMIC_REQUESTS`, a returned typed error marks the request for rollback after the contexts exit. Cleanup can still use the database, and the rollback includes writes made during permission checks.
+
+**Streaming responses are incompatible with `Allow`.** Django consumes the body after the operation returns. Hattori raises `ConfigError` before calling a declared JSONL or SSE view if any permission grants a context. It also rejects a directly returned `StreamingHttpResponse`. For streams, use a permission that returns `True` on success and scope any household-specific work inside the iterator.
 
 ## Who can see the docs
 

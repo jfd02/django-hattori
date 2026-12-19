@@ -25,7 +25,8 @@ class Allow:
     """Pass a permission and scope the authorized operation to a context.
 
     Supply a fresh, unentered context manager for each request. Async operations
-    also accept async context managers.
+    also accept async context managers. Streaming responses cannot use
+    permission contexts because Django reads their bodies after the operation.
     """
 
     context_manager: AbstractContextManager[Any] | AbstractAsyncContextManager[Any]

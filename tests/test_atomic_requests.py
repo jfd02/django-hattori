@@ -6,6 +6,7 @@ the rollback itself - for any error response, however it was signalled: raised
 or returned, from a view, an auth callback or a permission.
 """
 
+from contextlib import contextmanager
 from functools import wraps
 from typing import Literal
 
@@ -17,7 +18,7 @@ from django.test import Client
 from django.urls import path, resolve
 from someapp.models import Event
 
-from hattori import ApiError, BasePermission, Created, HattoriAPI
+from hattori import JSONL, Allow, ApiError, BasePermission, Created, HattoriAPI
 from hattori.decorators import decorate_view
 from hattori.errors import ConfigError, HttpError
 from hattori.security import HttpBearer
@@ -344,6 +345,51 @@ def test_error_response_rolls_back(atomic_requests, name, status):
 
     assert response.status_code == status
     assert not written(name)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("raw", [False, True])
+def test_permission_cleanup_precedes_request_rollback(atomic_requests, nested, raw):
+    cleaned = []
+
+    @contextmanager
+    def scope():
+        try:
+            yield
+        finally:
+            # Cleanup can still query the database, even on a returned error.
+            cleaned.append(written("endpoint"))
+
+    class Permit(BasePermission):
+        def check(self, request) -> Allow:
+            write("check")
+            return Allow(transaction.atomic() if nested else scope())
+
+    guarded = HattoriAPI(permissions=[Permit()])
+
+    @guarded.post("/")
+    def endpoint(request) -> Conflict:
+        write("endpoint")
+        return HttpResponse(status=409) if raw else Conflict()
+
+    assert TestClient(guarded).post("/").status_code == 409
+    assert cleaned == ([] if nested else [True])
+    assert written("check") is raw
+    assert written("endpoint") is raw
+
+
+def test_typed_error_before_first_stream_item_rolls_back(atomic_requests):
+    streaming = HattoriAPI()
+
+    @streaming.get("/")
+    def stream(request) -> JSONL[str] | Conflict:
+        write("stream")
+        if written("stream"):
+            return Conflict()  # noqa: B901 - an early response before the first yield
+        yield "item"
+
+    assert TestClient(streaming).get("/").status_code == 409
+    assert not written("stream")
 
 
 def test_error_the_framework_answers_itself_rolls_back(atomic_requests):
