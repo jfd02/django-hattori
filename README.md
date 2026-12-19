@@ -323,7 +323,7 @@ Keep setup lazy. In particular, `Allow(current_household.set(household_id))` wou
 
 With Django's `ATOMIC_REQUESTS`, a returned typed error marks the request for rollback after the contexts exit. Cleanup can still use the database, and the rollback includes writes made during permission checks.
 
-**Finish rendering inside the view.** Django normally renders a `TemplateResponse` after the view returns. With `Allow`, return `response.render()` to render it while the context is active. An unrendered response raises `ConfigError`.
+Return data matching the endpoint's response type. Hattori serializes it while the permission context is active. If a response defers rendering until after the operation, Hattori raises `ConfigError`.
 
 **Streaming responses are incompatible with `Allow`.** Django consumes the body after the operation returns. Hattori raises `ConfigError` before calling a declared JSONL or SSE view if any permission grants a context. It also rejects a directly returned `StreamingHttpResponse`. For streams, use a permission that returns `True` on success and scope any household-specific work inside the iterator.
 

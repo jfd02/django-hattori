@@ -11,7 +11,6 @@ from typing import Annotated, Any
 
 import pytest
 from django.http import FileResponse, HttpResponse, StreamingHttpResponse
-from django.template import engines
 from django.template.response import TemplateResponse
 from pydantic import field_serializer
 
@@ -495,7 +494,7 @@ async def test_awaitable_verdict_on_async_view():
     assert "anyOf" in denied["content"]["application/json"]["schema"]
 
 
-def test_template_must_be_rendered_inside_the_grant():
+def test_scoped_view_and_docs_reject_deferred_rendering():
     current = ContextVar("current", default="outside")
 
     @contextmanager
@@ -504,22 +503,22 @@ def test_template_must_be_rendered_inside_the_grant():
             yield
 
     api = HattoriAPI(permissions=[Scoped(scope)])
-    template = engines["django"].from_string("{{ current }}")
 
     @api.get("/{mode}")
     def view(request, mode: str) -> str:
-        response = TemplateResponse(request, template, {"current": current.get})
-        return response.render() if mode == "render" else response
+        if mode == "defer":
+            return TemplateResponse(request, "unused.html")
+        return current.get()
 
     api.docs.render_page = lambda request, api, **kwargs: TemplateResponse(
-        request, template
+        request, "unused.html"
     )
     client = TestClient(api)
     for path in ("/defer", "/docs"):
-        with pytest.raises(ConfigError, match="render"):
+        with pytest.raises(ConfigError, match="deferred rendering"):
             client.get(path)
         assert current.get() == "outside"
-    assert client.get("/render").content == b"inside"
+    assert client.get("/data").json() == "inside"
     assert current.get() == "outside"
 
 

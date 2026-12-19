@@ -133,14 +133,13 @@ _SCOPED_STREAM_ERROR = "Allow contexts cannot be used with streaming responses."
 
 
 def _require_rendered(response: object) -> None:
-    # Django calls render() after the view returns, outside the grant. Let
-    # callers render explicitly so template middleware isn't silently bypassed.
+    # Django would call render() after the permission context has closed.
     if callable(getattr(response, "render", None)) and not getattr(
         response, "is_rendered", False
     ):
         raise ConfigError(
-            "Allow contexts require a fully rendered response. "
-            "Call response.render() inside the view."
+            "Allow does not support deferred rendering. "
+            "Return data matching the endpoint's declared response type."
         )
 
 
