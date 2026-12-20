@@ -15,7 +15,12 @@ from django.views.decorators.csrf import csrf_exempt
 from openapi_contract import export_contract, validate_response
 
 from hattori import ApiError, BasePermission, HattoriAPI, HttpErrorBody, Router, Schema
-from hattori.errors import HttpError, get_http_error_model, set_http_error_model
+from hattori.errors import (
+    HttpError,
+    HttpErrorResponse,
+    get_http_error_model,
+    set_http_error_model,
+)
 from hattori.security import APIKeyCookie, APIKeyHeader, HttpBearer
 from hattori.testing import TestAsyncClient, TestClient
 
@@ -536,3 +541,31 @@ def test_passing_request_is_still_answered_by_the_view():
 
     assert response.status_code == 200
     assert response.json() == {"ok": True}
+
+
+def test_status_models_distinguish_framework_and_typed_auth_errors():
+    class MissingCredentials(HttpErrorResponse):
+        code: Literal["missing_credentials"] = "missing_credentials"
+
+    class AccessDenied(HttpErrorResponse):
+        code: Literal["access_denied"] = "access_denied"
+
+    api = _api(auth=TypedBearer(), permissions=[IsAdminEitherWay()])
+    client = TestClient(api)
+    set_http_error_model(MissingCredentials, status=401)
+    set_http_error_model(AccessDenied, status=403)
+    try:
+        document = export_contract(api)
+        for status, headers, typed, framework in (
+            ("401", {}, "bad_token", "missing_credentials"),
+            ("403", MEMBER, "not_admin", "access_denied"),
+        ):
+            response = client.get("/view", headers=headers)
+            assert response.json()["code"] == framework
+            validate_response(document, "/api/view", response)
+            schema = _schema(document, status)
+            assert len(schema["oneOf"]) == 2
+            assert set(schema["discriminator"]["mapping"]) == {typed, framework}
+    finally:
+        set_http_error_model(None, status=401)
+        set_http_error_model(None, status=403)

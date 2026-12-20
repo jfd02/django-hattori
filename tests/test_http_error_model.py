@@ -7,7 +7,7 @@ handler published a 400 body it never sent.
 """
 
 from http import HTTPStatus
-from typing import Self
+from typing import Literal, Self
 
 import pytest
 from django.core.exceptions import BadRequest, PermissionDenied, SuspiciousOperation
@@ -39,6 +39,15 @@ class Problem(HttpErrorBody):
     def from_error(cls, error: HttpError) -> Self:
         status = HTTPStatus(error.status_code)
         return cls(code=status.name.lower(), message=str(error))
+
+
+class MalformedBody(HttpErrorBody):
+    code: Literal["malformed_body"] = "malformed_body"
+    message: str
+
+    @classmethod
+    def from_error(cls, error: HttpError) -> Self:
+        return cls(message=str(error))
 
 
 class NameTaken(ApiError):
@@ -238,3 +247,96 @@ def test_model_must_subclass_http_error_body():
 def test_base_model_requires_from_error():
     with pytest.raises(NotImplementedError):
         HttpErrorBody.from_error(HttpError(400, "x"))
+
+
+def test_status_override_and_fallback_follow_changes_to_cached_schema(problem_model):
+    api = _api()
+    client = TestClient(api)
+    original = api.get_openapi_schema()
+    set_http_error_model(MalformedBody, status=400)
+    try:
+        assert get_http_error_model(400) is MalformedBody
+        assert get_http_error_model(415) is get_http_error_model() is Problem
+        document = export_contract(api)
+        assert api.get_openapi_schema() is not original
+        malformed = client.post("/items", body=b"{", content_type="application/json")
+        unsupported = client.post("/items", body=b"{", content_type="text/plain")
+        assert malformed.json() == {
+            "code": "malformed_body",
+            "message": "Cannot parse request body",
+        }
+        assert unsupported.json()["code"] == "unsupported_media_type"
+        for response in (malformed, unsupported):
+            validate_response(document, "/api/items", response, method="post")
+
+        set_http_error_model(HttpErrorResponse)
+        assert get_http_error_model(400) is MalformedBody
+        assert get_http_error_model(415) is HttpErrorResponse
+        assert "Problem" not in export_contract(api)["components"]["schemas"]
+    finally:
+        set_http_error_model(None, status=400)
+
+    assert get_http_error_model(400) is HttpErrorResponse
+    assert "MalformedBody" not in export_contract(api)["components"]["schemas"]
+
+
+def test_framework_error_joins_multiple_declared_errors():
+    class NameReserved(ApiError):
+        code = 400
+        error_code = "name_reserved"
+
+    api = HattoriAPI()
+
+    @api.post("/items")
+    def create(request, item: Item) -> NameTaken | NameReserved:
+        return NameTaken() if item.name == "taken" else NameReserved()
+
+    client = TestClient(api)
+    set_http_error_model(MalformedBody, status=400)
+    try:
+        document = export_contract(api)
+        responses = document["paths"]["/api/items"]["post"]["responses"]
+        schema = responses["400"]["content"]["application/json"]["schema"]
+        mapping = {
+            "name_taken": "#/components/schemas/NameTaken",
+            "name_reserved": "#/components/schemas/NameReserved",
+            "malformed_body": "#/components/schemas/MalformedBody",
+        }
+        assert schema == {
+            "oneOf": [{"$ref": ref} for ref in mapping.values()],
+            "discriminator": {"propertyName": "code", "mapping": mapping},
+        }
+        assert "code" in document["components"]["schemas"]["MalformedBody"]["required"]
+        for response in (
+            client.post("/items", json={"name": "taken"}),
+            client.post("/items", json={"name": "reserved"}),
+            client.post("/items", body=b"{", content_type="application/json"),
+        ):
+            validate_response(document, "/api/items", response, method="post")
+    finally:
+        set_http_error_model(None, status=400)
+
+
+def test_duplicate_code_keeps_framework_error_separate():
+    class DuplicateCode(HttpErrorResponse):
+        code: Literal["name_taken"] = "name_taken"
+
+    set_http_error_model(DuplicateCode, status=400)
+    try:
+        document = export_contract(_api())
+    finally:
+        set_http_error_model(None, status=400)
+
+    responses = document["paths"]["/api/unique-items"]["post"]["responses"]
+    assert responses["400"]["content"]["application/json"]["schema"] == {
+        "anyOf": [
+            {"$ref": "#/components/schemas/NameTaken"},
+            {"$ref": "#/components/schemas/DuplicateCode"},
+        ]
+    }
+
+
+@pytest.mark.parametrize("status", [99, 600, "400"])
+def test_invalid_http_status_is_refused(status):
+    with pytest.raises(ConfigError, match="HTTP status"):
+        set_http_error_model(MalformedBody, status=status)

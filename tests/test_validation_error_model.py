@@ -9,9 +9,10 @@ the response whenever they drifted.
 from typing import Any, Literal, Self
 
 import pytest
+from openapi_contract import export_contract, validate_response
 from pydantic import BaseModel, field_validator
 
-from hattori import HattoriAPI, Query, Schema, ValidationErrorBody
+from hattori import ApiError, HattoriAPI, Query, Schema, ValidationErrorBody
 from hattori.errors import (
     ConfigError,
     ValidationErrorResponse,
@@ -161,6 +162,34 @@ def test_response_and_schema_cannot_drift(problem_model):
     r = client.get("/items?count=abc")
     documented = _documented_422(api.get_openapi_schema())
     assert set(r.json()) == set(documented["properties"])
+
+
+def test_validation_and_declared_422_share_a_code_discriminator(problem_model):
+    class InvalidCount(ApiError):
+        code = 422
+        error_code = "invalid_count"
+
+    api = HattoriAPI()
+
+    @api.get("/counts")
+    def counts(request, count: int) -> Out | InvalidCount:
+        return InvalidCount() if count < 0 else Out(ok=count)
+
+    document = export_contract(api)
+    response = document["paths"]["/api/counts"]["get"]["responses"]["422"]
+    schema = response["content"]["application/json"]["schema"]
+    assert schema["discriminator"] == {
+        "propertyName": "code",
+        "mapping": {
+            "invalid_count": "#/components/schemas/InvalidCount",
+            "validation_error": "#/components/schemas/Problem",
+        },
+    }
+    assert len(schema["oneOf"]) == 2
+    assert "code" in document["components"]["schemas"]["Problem"]["required"]
+    client = TestClient(api)
+    for count in ("abc", "-1"):
+        validate_response(document, "/api/counts", client.get(f"/counts?count={count}"))
 
 
 def test_swapping_back_restores_the_default(problem_model):

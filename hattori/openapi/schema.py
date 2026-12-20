@@ -13,6 +13,8 @@ from hattori.compatibility.util import UNION_TYPES
 from hattori.errors import (
     ConfigError,
     ErrorBody,
+    HttpErrorBody,
+    ValidationErrorBody,
     error_body_by_alias,
     get_http_error_model,
     get_validation_error_model,
@@ -191,6 +193,12 @@ def _params_can_fail_validation(model: Any) -> bool:
     return False
 
 
+def _framework_error_model(status: int) -> type[HttpErrorBody | ValidationErrorBody]:
+    if status == 422:
+        return get_validation_error_model()
+    return get_http_error_model(status)
+
+
 class OpenAPISchema(dict):
     def __init__(
         self, api: HattoriAPI, path_prefix: str, *, include_internal: bool = False
@@ -202,11 +210,10 @@ class OpenAPISchema(dict):
         self.path_prefix = path_prefix
         self.schemas: dict[str, Any] = {}
         self.securitySchemes: dict[str, Any] = {}
-        self._error_models = (get_validation_error_model(), get_http_error_model())
+        self._error_models: dict[int, type[HttpErrorBody | ValidationErrorBody]] = {}
+        self._error_titles: dict[type[HttpErrorBody | ValidationErrorBody], str] = {}
         # (path below the mount point, its methods) for every documented path
         self._routes: list[tuple[str, dict[str, Any]]] = []
-        self._validation_error_title: str | None = None
-        self._http_error_title: str | None = None
         # (final component name, serialized message field) -> declared message
         self._error_messages: dict[tuple[str, str], str] = {}
         extra_info = api.openapi_extra.get("info", {})
@@ -266,8 +273,10 @@ class OpenAPISchema(dict):
 
         The error models are process-wide and can be swapped at any time.
         """
-        installed = (get_validation_error_model(), get_http_error_model())
-        return self._error_models == installed
+        return all(
+            _framework_error_model(status) is model
+            for status, model in self._error_models.items()
+        )
 
     def with_path_prefix(self, path_prefix: str) -> OpenAPISchema:
         """This document as it is served from another mount point.
@@ -634,7 +643,11 @@ class OpenAPISchema(dict):
                         )
                     ),
                 )[0]
-                self._prefer_one_of_for_const_property_union(schema, "code")
+                if "oneOf" not in schema and isinstance(schema.get("anyOf"), list):
+                    union = self._code_union(schema["anyOf"])
+                    if union:
+                        del schema["anyOf"]
+                        schema.update(union)
                 # Only the streamed body carries the stream media type. Other
                 # responses on a streaming op (auth/permission short-circuits,
                 # extra declared errors) are dispatched as ordinary JSON at
@@ -656,14 +669,14 @@ class OpenAPISchema(dict):
             # A body that cannot be read is answered before Pydantic validation.
             # Preserve explicitly declared 400 responses alongside the
             # framework's HttpError body.
-            self._add_response_schema(result, 400, self._http_error_schema())
+            self._add_framework_error(result, 400)
 
         if self._reads_json_body(operation):
             # A body that does not say it is JSON is refused before it is read.
-            self._add_response_schema(result, 415, self._http_error_schema())
+            self._add_framework_error(result, 415)
 
         if self._can_send_default_401(operation):
-            self._add_response_schema(result, 401, self._http_error_schema())
+            self._add_framework_error(result, 401)
 
         challenge = auth_challenges(operation.auth_callbacks)
         if 401 in result and challenge:
@@ -676,17 +689,19 @@ class OpenAPISchema(dict):
             }
 
         if self._can_send_default_403(operation, method):
-            self._add_response_schema(result, 403, self._http_error_schema())
+            self._add_framework_error(result, 403)
 
         if operation.models and self._can_fail_validation(operation):
-            validation_schema = {
-                "$ref": REF_TEMPLATE.format(model=self._get_validation_error_title())
-            }
-            self._add_response_schema(result, 422, validation_schema)
+            self._add_framework_error(result, 422)
 
         return result
 
-    def _add_response_schema(self, result: dict, status: int, schema: dict) -> None:
+    def _add_framework_error(self, result: dict, status: int) -> None:
+        model = self._error_models.setdefault(status, _framework_error_model(status))
+        if model not in self._error_titles:
+            self._error_titles[model] = self._register_error_model(model)
+        schema = {"$ref": REF_TEMPLATE.format(model=self._error_titles[model])}
+
         response = result.setdefault(
             status, {"description": HTTP_STATUS_PHRASES[status]}
         )
@@ -694,15 +709,20 @@ class OpenAPISchema(dict):
             self.api.renderer.media_type, {}
         )
         existing = media.get("schema")
-        # Keep discriminators local to explicitly declared error unions.
-        media["schema"] = (
-            schema
-            if existing is None or existing == schema
-            else {"anyOf": [existing, schema]}
-        )
+        if existing is None or existing == schema:
+            media["schema"] = schema
+            return
 
-    def _http_error_schema(self) -> dict[str, str]:
-        return {"$ref": REF_TEMPLATE.format(model=self._get_http_error_title())}
+        # Extend a declared code union only if all its branches and the
+        # framework response can still be distinguished by code.
+        variants = [existing, schema]
+        if (
+            "oneOf" in existing
+            and existing.get("discriminator", {}).get("propertyName") == "code"
+            and existing.keys() <= {"oneOf", "discriminator", "title"}
+        ):
+            variants = [*existing["oneOf"], schema]
+        media["schema"] = self._code_union(variants) or {"anyOf": [existing, schema]}
 
     def _can_fail_to_read_body(self, operation: Operation, method: str) -> bool:
         """Whether the operation can answer a body it cannot read with a 400.
@@ -771,20 +791,6 @@ class OpenAPISchema(dict):
             or _params_can_fail_validation(model)
             for model in operation.models
         )
-
-    def _get_validation_error_title(self) -> str:
-        title = self._validation_error_title
-        if title is None:
-            title = self._register_error_model(get_validation_error_model())
-            self._validation_error_title = title
-        return title
-
-    def _get_http_error_title(self) -> str:
-        title = self._http_error_title
-        if title is None:
-            title = self._register_error_model(get_http_error_model())
-            self._http_error_title = title
-        return title
 
     def _register_error_model(self, model: Any) -> str:
         # As the default handlers dump it.
@@ -871,38 +877,24 @@ class OpenAPISchema(dict):
             result["securitySchemes"] = self.securitySchemes
         return result
 
-    def _prefer_one_of_for_const_property_union(
-        self, schema: dict[str, Any], property_name: str
-    ) -> None:
-        """Rewrite unambiguous response unions from anyOf to oneOf.
-
-        Pydantic emits plain ``anyOf`` for Python unions. For error responses
-        where every branch has a unique constant ``code`` value, those branches
-        are mutually exclusive and OpenAPI should expose that stronger contract.
-        """
-        variants = schema.get("anyOf")
-        if not isinstance(variants, list) or "oneOf" in schema:
-            return
-
+    def _code_union(self, variants: list[Any]) -> dict[str, Any] | None:
+        """Build a discriminated oneOf only for distinct constant string codes."""
         mapping: dict[str, str] = {}
         for variant in variants:
             if not isinstance(variant, dict):
-                return
+                return None
             ref = variant.get("$ref")
             if not isinstance(ref, str):
-                return
+                return None
             name = ref.rsplit("/", 1)[-1]
-            value = self._schema_const_property_value(
-                self.schemas.get(name), property_name
-            )
+            value = self._schema_const_property_value(self.schemas.get(name), "code")
             if value is None or value in mapping:
-                return
+                return None
             mapping[value] = ref
 
-        schema["oneOf"] = schema.pop("anyOf")
-        schema["discriminator"] = {
-            "propertyName": property_name,
-            "mapping": mapping,
+        return {
+            "oneOf": variants,
+            "discriminator": {"propertyName": "code", "mapping": mapping},
         }
 
     def _schema_const_property_value(
