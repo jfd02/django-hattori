@@ -97,10 +97,14 @@ class ResponseJsonSchema(HattoriGenerateJsonSchema):
                     defaulted_code = not required
             fields.append((name, required, field))
         result = super()._named_required_fields_schema(fields)
-        if defaulted_code and "code" not in result.get("required", ()):
+        if defaulted_code:
             code = result["properties"].get("code")
             if constant_string(code, self._resolve_definition) is not None:
                 result.setdefault("required", []).append("code")
+        # Several Python fields can share a serialization alias. JSON Schema
+        # requires each serialized property name to appear at most once.
+        if "required" in result:
+            result["required"] = list(dict.fromkeys(result["required"]))
         return result
 
     def _resolve_definition(self, ref: str) -> Any:

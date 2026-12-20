@@ -788,8 +788,14 @@ def test_aliased_and_nullable_responses_keep_shared_model():
     )
 
 
-def test_required_wire_name_is_unique_when_a_field_also_uses_that_alias():
+@pytest.mark.parametrize("defaults_required", [False, True])
+def test_required_wire_name_is_unique_when_a_field_also_uses_that_alias(
+    defaults_required,
+):
     class Out(Schema):
+        model_config = ConfigDict(
+            json_schema_serialization_defaults_required=defaults_required
+        )
         kind: str = Field(serialization_alias="code")
         code: Literal["ready"] = "ready"
 
