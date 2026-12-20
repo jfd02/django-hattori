@@ -685,3 +685,106 @@ def test_alias_of_one_branch_keeps_its_own_description():
     schema = responses["409"]["content"]["application/json"]["schema"]
     assert "description" not in schema
     assert schema["oneOf"][0]["description"] == "Name taken"
+
+
+def test_explicit_discriminator_points_to_the_final_union_branches():
+    class Taken(Schema):
+        code: Literal["taken"] = "taken"
+
+    class Reserved(Schema):
+        code: Literal["reserved"] = "reserved"
+
+    class Blocked(Schema):
+        code: Literal["blocked"] = "blocked"
+
+    type Pair = Taken | Reserved
+
+    class Conflict(APIReturn[Annotated[Pair | Blocked, Field(discriminator="code")]]):
+        code = 409
+
+    api = HattoriAPI()
+
+    @api.get("/items")
+    def read(request) -> Conflict:
+        return Conflict(Taken())
+
+    document = export_contract(api)
+    responses = document["paths"]["/api/items"]["get"]["responses"]
+    schema = responses["409"]["content"]["application/json"]["schema"]
+    assert schema["discriminator"]["mapping"] == {
+        "taken": "#/components/schemas/Taken",
+        "reserved": "#/components/schemas/Reserved",
+        "blocked": "#/components/schemas/Blocked",
+    }
+    validate_response(document, "/api/items", TestClient(api).get("/items"))
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_explicit_tag_can_be_omitted_by_the_response_serializer(nested):
+    class Taken(Schema):
+        code: Literal["taken"] = "taken"
+
+    class Reserved(Schema):
+        code: Literal["reserved"] = "reserved"
+
+    class Invalid(Schema):
+        code: Literal["invalid"] = "invalid"
+
+    class Blocked(Schema):
+        code: Literal["blocked"] = "blocked"
+
+    type NameProblems = Taken | Reserved
+    type OtherProblems = Invalid | Blocked
+    problems = NameProblems | OtherProblems if nested else Taken | Reserved
+
+    class Bad(APIReturn[Annotated[problems, Field(discriminator="code")]]):
+        code = 400
+
+    api = HattoriAPI()
+
+    @api.post("/items", exclude_defaults=True)
+    def create(request, item: Item) -> Bad:
+        return Bad(Taken())
+
+    document = export_contract(api)
+    response = TestClient(api).post("/items", json={"name": "taken"})
+    assert response.json() == {}
+    validate_response(document, "/api/items", response, method="post")
+
+
+def test_omitted_tag_preserves_union_and_sibling_constraints():
+    class Taken(Schema):
+        code: Literal["taken"] = "taken"
+        name: str
+
+    class Reserved(Schema):
+        code: Literal["reserved"] = "reserved"
+        owner: str
+
+    constraints = [{"properties": {"name": {"minLength": 1}}}]
+
+    class Bad(
+        APIReturn[
+            Annotated[
+                Taken | Reserved,
+                Field(discriminator="code", json_schema_extra={"anyOf": constraints}),
+            ]
+        ]
+    ):
+        code = 400
+
+    api = HattoriAPI()
+
+    @api.get("/items", exclude_defaults=True)
+    def read(request) -> Bad:
+        return Bad(Taken(name="item"))
+
+    document = export_contract(api)
+    response = document["paths"]["/api/items"]["get"]["responses"]["400"]
+    schema = response["content"]["application/json"]["schema"]
+    assert schema["anyOf"] == constraints
+    assert {arm["$ref"] for arm in schema["allOf"][0]["anyOf"]} == {
+        "#/components/schemas/Taken",
+        "#/components/schemas/Reserved",
+    }
+    validate_response(document, "/api/items", TestClient(api).get("/items"))

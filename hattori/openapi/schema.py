@@ -600,6 +600,13 @@ class OpenAPISchema(dict):
                 mode=mode,
             ).copy()
 
+        if mode == "serialization":
+            # Work with the complete schema: field annotations may have added
+            # constraints beside a Pydantic discriminator.
+            union = CodeUnion(schema.get("$defs", {}))
+            for node in schema_nodes(schema):
+                union.allow_omitted_code(node)
+
         # move Schemas from definitions
         if schema.get("$defs"):
             ref_renames = self.add_schema_definitions(
