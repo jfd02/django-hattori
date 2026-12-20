@@ -6,6 +6,8 @@ was fixed at ``{"detail": str}``, so a project that replaced the ``HttpError``
 handler published a 400 body it never sent.
 """
 
+from dataclasses import dataclass
+from enum import StrEnum
 from http import HTTPStatus
 from typing import Annotated, Literal, Self
 
@@ -13,7 +15,7 @@ import pytest
 from django.core.exceptions import BadRequest, PermissionDenied, SuspiciousOperation
 from django.http import Http404
 from openapi_contract import export_contract, validate_response
-from pydantic import Field
+from pydantic import MISSING, Field
 
 from hattori import ApiError, APIReturn, HattoriAPI, HttpErrorBody, Schema
 from hattori.errors import (
@@ -390,7 +392,7 @@ def test_code_discriminator_requires_both_codes_on_the_wire(
         assert "code" in document["components"]["schemas"]["DomainBody"]["required"]
 
 
-def test_described_code_union_keeps_description_when_framework_error_joins():
+def test_code_union_keeps_annotations_when_framework_error_joins():
     class Taken(Schema):
         code: Literal["taken"]
 
@@ -400,7 +402,13 @@ def test_described_code_union_keeps_description_when_framework_error_joins():
     class NameErrorResponse(
         APIReturn[
             Annotated[
-                Taken | Reserved, Field(discriminator="code", description="Name error")
+                Taken | Reserved,
+                Field(
+                    discriminator="code",
+                    title="Name errors",
+                    description="Name error",
+                    examples=[{"code": "reserved"}],
+                ),
             ]
         ]
     ):
@@ -420,10 +428,118 @@ def test_described_code_union_keeps_description_when_framework_error_joins():
 
     responses = document["paths"]["/api/items"]["post"]["responses"]
     schema = responses["400"]["content"]["application/json"]["schema"]
+    assert schema["title"] == "Name errors"
     assert schema["description"] == "Name error"
+    assert schema["examples"] == [{"code": "reserved"}]
     assert len(schema["oneOf"]) == 3
     assert set(schema["discriminator"]["mapping"]) == {
         "taken",
         "reserved",
         "malformed_body",
     }
+
+
+@pytest.mark.parametrize("default", ["malformed", MISSING])
+def test_missing_sentinel_can_omit_a_defaulted_code(default):
+    class MaybeMissing(HttpErrorBody):
+        code: Literal["malformed"] | MISSING = default
+        message: str
+
+        @classmethod
+        def from_error(cls, error):
+            return cls(message=str(error), code=MISSING)
+
+    api = _api()
+    set_http_error_model(MaybeMissing, status=400)
+    try:
+        document = export_contract(api)
+        response = TestClient(api).post(
+            "/unique-items", body=b"{", content_type="application/json"
+        )
+    finally:
+        set_http_error_model(None, status=400)
+
+    assert "code" not in response.json()
+    validate_response(document, "/api/unique-items", response, method="post")
+    responses = document["paths"]["/api/unique-items"]["post"]["responses"]
+    assert "anyOf" in responses["400"]["content"]["application/json"]["schema"]
+
+
+def test_referenced_constant_codes_join_the_discriminator():
+    type MalformedCode = Literal["malformed"]
+
+    class Malformed(HttpErrorBody):
+        code: MalformedCode
+
+        @classmethod
+        def from_error(cls, error):
+            return cls(code="malformed")
+
+    class Reason(StrEnum):
+        TAKEN = "taken"
+
+    class TakenBody(Schema):
+        code: Reason = Reason.TAKEN
+
+    class Taken(APIReturn[TakenBody]):
+        code = 400
+
+    api = HattoriAPI()
+
+    @api.post("/items")
+    def create(request, item: Item) -> Item | Taken:
+        return Taken(TakenBody())
+
+    set_http_error_model(Malformed, status=400)
+    try:
+        document = export_contract(api)
+        client = TestClient(api)
+        for response in (
+            client.post("/items", json={"name": "taken"}),
+            client.post("/items", body=b"{", content_type="application/json"),
+        ):
+            validate_response(document, "/api/items", response, method="post")
+    finally:
+        set_http_error_model(None, status=400)
+
+    responses = document["paths"]["/api/items"]["post"]["responses"]
+    schema = responses["400"]["content"]["application/json"]["schema"]
+    assert schema["discriminator"]["mapping"] == {
+        "taken": "#/components/schemas/TakenBody",
+        "malformed": "#/components/schemas/Malformed",
+    }
+
+
+@pytest.mark.parametrize(
+    "options", [{}, {"exclude_unset": True}, {"exclude_defaults": True}]
+)
+def test_defaulted_dataclass_code_follows_serialization(options):
+    @dataclass
+    class TakenBody:
+        code: Literal["taken"] = "taken"
+
+    class Taken(APIReturn[TakenBody]):
+        code = 400
+
+    api = HattoriAPI()
+
+    @api.post("/items", **options)
+    def create(request, item: Item) -> Item | Taken:
+        return Taken(TakenBody())
+
+    set_http_error_model(MalformedBody, status=400)
+    try:
+        document = export_contract(api)
+        response = TestClient(api).post("/items", json={"name": "taken"})
+    finally:
+        set_http_error_model(None, status=400)
+
+    validate_response(document, "/api/items", response, method="post")
+    responses = document["paths"]["/api/items"]["post"]["responses"]
+    schema = responses["400"]["content"]["application/json"]["schema"]
+    if options.get("exclude_defaults"):
+        assert response.json() == {}
+        assert "anyOf" in schema
+    else:
+        assert response.json() == {"code": "taken"}
+        assert set(schema["discriminator"]["mapping"]) == {"taken", "malformed_body"}

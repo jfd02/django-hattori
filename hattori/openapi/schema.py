@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, get_args, get_origin
 
 from pydantic.fields import FieldInfo
 from pydantic.json_schema import JsonSchemaMode, models_json_schema
-from pydantic_core import core_schema
+from pydantic_core import MISSING, core_schema
 
 from hattori.compatibility.util import UNION_TYPES
 from hattori.errors import (
@@ -45,6 +45,19 @@ BODY_CONTENT_TYPES: dict[str, str] = {
 CSRF_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
 
 
+# These annotations can accompany a union when another branch is added.
+# Validation constraints on the declared branches must stay local to them.
+_UNION_ANNOTATIONS = frozenset({
+    "title",
+    "description",
+    "examples",
+    "example",
+    "deprecated",
+    "readOnly",
+    "writeOnly",
+})
+
+
 class ResponseJsonSchema(HattoriGenerateJsonSchema):
     """Describe the fields included when a response is serialized."""
 
@@ -77,52 +90,65 @@ class ResponseJsonSchema(HattoriGenerateJsonSchema):
                 )
                 if (
                     value_schema["type"] == "default"
-                    and (self.exclude_defaults or self.exclude_unset)
-                ) or (self.exclude_none and self._allows_none(value_schema)):
+                    and (
+                        self.exclude_defaults
+                        or (self.exclude_unset and field["type"] != "dataclass-field")
+                    )
+                ) or self._can_omit_value(value_schema):
                     required = False
                 elif (
-                    field["type"] == "model-field"
+                    field["type"] in ("model-field", "dataclass-field")
                     and value_schema["type"] == "default"
                     and field.get("serialization_exclude_if") is None
                     and (self._get_alias_name(field, name) if self.by_alias else name)
                     == "code"
                 ):
-                    # A defaulted discriminator is still sent. Keep this local
-                    # to model fields so optional TypedDict keys stay optional.
+                    # Models and dataclasses supply defaults. An optional
+                    # TypedDict key can still be absent.
                     required = True
             fields.append((name, required, field))
         return super()._named_required_fields_schema(fields)
 
-    def _allows_none(
+    def _can_omit_value(
         self, schema: core_schema.CoreSchema, seen_refs: frozenset[str] = frozenset()
     ) -> bool:
         # Exclusion happens before field serialization. Inspect the input core
         # schema, including named type aliases, rather than the serialized type.
         schema_type = schema["type"]
-        if schema_type in ("any", "none", "nullable"):
+        if schema_type == "missing-sentinel":
             return True
-        if schema_type == "function-plain":
-            # Plain validators replace type validation entirely and may return
-            # None even if a field serializer advertises a non-null result.
+        if schema_type in ("any", "none", "function-plain"):
+            # A plain validator may return None even if a field serializer
+            # advertises a non-null result.
+            return self.exclude_none
+        if schema_type == "nullable":
+            return self.exclude_none or self._can_omit_value(
+                schema["schema"], seen_refs
+            )
+        if schema_type == "default" and schema.get("default") is MISSING:
             return True
         if schema_type == "json":
             # Json[T] holds the decoded value at serialization time; bare Json
             # accepts any JSON value, including null.
             inner = schema.get("schema")
-            return inner is None or self._allows_none(inner, seen_refs)
+            return (
+                self.exclude_none
+                if inner is None
+                else self._can_omit_value(inner, seen_refs)
+            )
         if schema_type == "literal":
-            return None in schema["expected"]
+            return self.exclude_none and None in schema["expected"]
         if schema_type == "definition-ref":
             ref = schema["schema_ref"]
             definition = self._core_definitions.get(ref)
             return (
                 definition is not None
                 and ref not in seen_refs
-                and self._allows_none(definition, seen_refs | {ref})
+                and self._can_omit_value(definition, seen_refs | {ref})
             )
         if schema_type == "union":
             return any(
-                self._allows_none(
+                self._can_omit_value(
                     choice[0] if isinstance(choice, tuple) else choice, seen_refs
                 )
                 for choice in schema["choices"]
@@ -134,7 +160,7 @@ class ResponseJsonSchema(HattoriGenerateJsonSchema):
             "function-wrap",
             "definitions",
         ):
-            return self._allows_none(schema["schema"], seen_refs)
+            return self._can_omit_value(schema["schema"], seen_refs)
         return False
 
 
@@ -725,17 +751,21 @@ class OpenAPISchema(dict):
 
         # Extend a declared code union only if all its branches and the
         # framework response can still be distinguished by code.
-        variants = [existing, schema]
         if (
             "oneOf" in existing
             and existing.get("discriminator", {}).get("propertyName") == "code"
-            and existing.keys() <= {"oneOf", "discriminator", "title", "description"}
+            and existing.keys() - {"oneOf", "discriminator"} <= _UNION_ANNOTATIONS
         ):
-            variants = [*existing["oneOf"], schema]
-        union = self._code_union(variants)
-        if union and "oneOf" in existing and "description" in existing:
-            union["description"] = existing["description"]
-        media["schema"] = union or {"anyOf": [existing, schema]}
+            union = self._code_union([*existing["oneOf"], schema])
+            if union:
+                merged = {**existing, **union}
+                # Omit the generic title Pydantic gives the response wrapper.
+                if merged.get("title") == "Response":
+                    del merged["title"]
+                media["schema"] = merged
+                return
+        variants = [existing, schema]
+        media["schema"] = self._code_union(variants) or {"anyOf": variants}
 
     def _can_fail_to_read_body(self, operation: Operation, method: str) -> bool:
         """Whether the operation can answer a body it cannot read with a 400.
@@ -925,22 +955,23 @@ class OpenAPISchema(dict):
         if not isinstance(properties, dict):
             return None
         prop_schema = properties.get(property_name)
-        if not isinstance(prop_schema, dict):
-            return None
-
-        const_value = prop_schema.get("const")
-        if isinstance(const_value, str):
-            return const_value
-
-        enum_value = prop_schema.get("enum")
-        if (
-            isinstance(enum_value, list)
-            and len(enum_value) == 1
-            and isinstance(enum_value[0], str)
-        ):
-            return enum_value[0]
-
-        return None
+        # Named literals and enums can live in a component. Hattori wraps
+        # references with defaults in a single-branch allOf.
+        prefix = REF_TEMPLATE.format(model="")
+        seen: set[str] = set()
+        while True:
+            match prop_schema:
+                case {"const": str(value)} | {"enum": [str(value)]}:
+                    return value
+                case {"$ref": str(ref)}:
+                    if not ref.startswith(prefix) or ref in seen:
+                        return None
+                    seen.add(ref)
+                    prop_schema = self.schemas.get(ref.removeprefix(prefix))
+                case {"allOf": [inner]}:
+                    prop_schema = inner
+                case _:
+                    return None
 
     def rename_schema_refs(self, value: Any, ref_renames: dict[str, str]) -> None:
         refs = {
