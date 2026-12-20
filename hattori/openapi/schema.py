@@ -19,6 +19,8 @@ from hattori.errors import (
     get_http_error_model,
     get_validation_error_model,
 )
+from hattori.openapi.response_unions import DEFAULTED_CODE, CodeUnion
+from hattori.openapi.response_unions import REF_TEMPLATE as REF_TEMPLATE
 from hattori.operation import Operation
 from hattori.params.models import FormModel, ParamModel, TModels, _MultiPartBodyModel
 from hattori.schema import CoreSchemaField, HattoriGenerateJsonSchema
@@ -30,7 +32,6 @@ if TYPE_CHECKING:
     from hattori import HattoriAPI  # pragma: no cover
     from hattori.router import BoundRouter  # pragma: no cover
 
-REF_TEMPLATE: str = "#/components/schemas/{model}"
 
 # Override phrases updated in RFC 9110 so output is consistent across Python versions.
 HTTP_STATUS_PHRASES = {**_stdlib_responses, 422: "Unprocessable Content"}
@@ -43,19 +44,6 @@ BODY_CONTENT_TYPES: dict[str, str] = {
 
 # Methods Django's CSRF check lets through without a token.
 CSRF_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
-
-
-# These annotations can accompany a union when another branch is added.
-# Validation constraints on the declared branches must stay local to them.
-_UNION_ANNOTATIONS = frozenset({
-    "title",
-    "description",
-    "examples",
-    "example",
-    "deprecated",
-    "readOnly",
-    "writeOnly",
-})
 
 
 class ResponseJsonSchema(HattoriGenerateJsonSchema):
@@ -81,6 +69,7 @@ class ResponseJsonSchema(HattoriGenerateJsonSchema):
         self, named_required_fields: Sequence[tuple[str, bool, CoreSchemaField]]
     ) -> dict[str, Any]:
         fields = []
+        defaulted_code = False
         for name, required, field in named_required_fields:
             if self.mode == "serialization":
                 value_schema = (
@@ -105,9 +94,12 @@ class ResponseJsonSchema(HattoriGenerateJsonSchema):
                 ):
                     # Models and dataclasses supply defaults. An optional
                     # TypedDict key can still be absent.
-                    required = True
+                    defaulted_code = not required
             fields.append((name, required, field))
-        return super()._named_required_fields_schema(fields)
+        result = super()._named_required_fields_schema(fields)
+        if defaulted_code:
+            result[DEFAULTED_CODE] = True
+        return result
 
     def _can_omit_value(
         self, schema: core_schema.CoreSchema, seen_refs: frozenset[str] = frozenset()
@@ -246,6 +238,9 @@ class OpenAPISchema(dict):
         self.path_prefix = path_prefix
         self.schemas: dict[str, Any] = {}
         self.securitySchemes: dict[str, Any] = {}
+        # Finalize generated unions after openapi_extra has extended them
+        # and every operation has registered its component references.
+        self._response_unions: list[dict[str, Any]] = []
         self._error_models: dict[int, type[HttpErrorBody | ValidationErrorBody]] = {}
         self._error_titles: dict[type[HttpErrorBody | ValidationErrorBody], str] = {}
         # (path below the mount point, its methods) for every documented path
@@ -403,31 +398,31 @@ class OpenAPISchema(dict):
                     )
                     self.deep_dict_update(responses, {key: response})
                 extra["responses"] = responses
-            self._drop_replaced_schemas(result, extra)
+            self._prepare_body_schemas(result, extra)
             self.deep_dict_update(result, extra)
             result["operationId"] = op_id
 
         return result
 
-    def _drop_replaced_schemas(
+    def _prepare_body_schemas(
         self, result: dict[str, Any], extra: dict[str, Any]
     ) -> None:
-        """Drop each generated body schema that ``extra`` points elsewhere.
+        """Prepare body schemas for the recursive openapi_extra merge.
 
-        ``openapi_extra`` is merged into the operation key by key, so the
-        keywords of a schema it supplies refine the generated schema. A ``$ref``
-        is the exception: it names another schema outright. Merged over a
-        generated ``$ref`` it takes its place, but a body generated as a union
-        has no ``$ref`` to take the place of, and would be left beside it.
+        A reference replaces a schema outright. Response alternatives extend
+        the generated list, which must have a single union keyword: sibling
+        anyOf and oneOf would require a response to satisfy both.
         """
-        bodies = [(result.get("requestBody"), extra.get("requestBody"))]
+        bodies: list[tuple[Any, Any, bool]] = [
+            (result.get("requestBody"), extra.get("requestBody"), False)
+        ]
         responses = extra.get("responses")
         if isinstance(responses, dict):
             bodies += [
-                (result["responses"].get(status), response)
+                (result["responses"].get(status), response, True)
                 for status, response in responses.items()
             ]
-        for generated, supplied in bodies:
+        for generated, supplied, is_response in bodies:
             if not (isinstance(generated, dict) and isinstance(supplied, dict)):
                 continue
             content = supplied.get("content")
@@ -435,8 +430,31 @@ class OpenAPISchema(dict):
                 continue
             for media_type, media in content.items():
                 schema = media.get("schema") if isinstance(media, dict) else None
-                if isinstance(schema, dict) and "$ref" in schema:
-                    generated.get("content", {}).get(media_type, {}).pop("schema", None)
+                if not isinstance(schema, dict):
+                    continue
+                target = generated.get("content", {}).get(media_type, {})
+                if "$ref" in schema:
+                    target.pop("schema", None)
+                elif is_response:
+                    self._prepare_response_alternatives(target.get("schema"), schema)
+
+    def _prepare_response_alternatives(
+        self, generated: Any, extra: dict[str, Any]
+    ) -> None:
+        if not isinstance(generated, dict):
+            return
+        keywords = extra.keys() & {"anyOf", "oneOf"}
+        if len(keywords) != 1:
+            return
+        keyword = keywords.pop()
+        if not isinstance(extra[keyword], list):
+            return
+        if "$ref" in generated or "oneOf" in generated:
+            original = generated.copy()
+            generated.clear()
+            generated["anyOf"] = [original]
+        if keyword == "oneOf" and "anyOf" in generated:
+            extra["anyOf"] = extra.pop("oneOf")
 
     def operation_parameters(self, operation: Operation) -> list[dict[str, Any]]:
         result = []
@@ -542,6 +560,7 @@ class OpenAPISchema(dict):
         mode: JsonSchemaMode = "validation",
         ref_name_suffix: str = "",
         error_models: tuple[type[ErrorBody], ...] = (),
+        error_response: bool = False,
         schema_generator: type[HattoriGenerateJsonSchema] = HattoriGenerateJsonSchema,
     ) -> tuple[dict[str, Any], bool]:
         error_refs: dict[type[ErrorBody], str] = {}
@@ -570,6 +589,14 @@ class OpenAPISchema(dict):
                 schema_generator=schema_generator,
                 mode=mode,
             ).copy()
+
+        if issubclass(schema_generator, ResponseJsonSchema):
+            # Resolve candidates against this model's local definitions before
+            # the collision-aware component registry compares their schemas.
+            response = schema["properties"]["response"] if remove_level else schema
+            CodeUnion(schema.get("$defs", {})).require_codes(response, error_response)
+            for node in schema_nodes(schema):
+                node.pop(DEFAULTED_CODE, None)
 
         # move Schemas from definitions
         if schema.get("$defs"):
@@ -667,23 +694,18 @@ class OpenAPISchema(dict):
             details: dict[str, Any] = {"description": description}
             if model is not None:
                 ref_name_suffix = "_by_alias" if operation.by_alias else ""
+                annotation = model.model_fields["response"].annotation
                 schema = self._create_schema_from_model(
                     model,
                     by_alias=operation.by_alias,
                     mode="serialization",
                     ref_name_suffix=ref_name_suffix,
                     schema_generator=generator,
-                    error_models=tuple(
-                        self._error_body_models(
-                            model.model_fields["response"].annotation
-                        )
-                    ),
+                    error_models=tuple(self._error_body_models(annotation)),
+                    error_response=status >= 400,
                 )[0]
-                if "oneOf" not in schema and isinstance(schema.get("anyOf"), list):
-                    union = self._code_union(schema["anyOf"])
-                    if union:
-                        del schema["anyOf"]
-                        schema.update(union)
+                if "anyOf" in schema or "oneOf" in schema or "$ref" in schema:
+                    self._response_unions.append(schema)
                 # Only the streamed body carries the stream media type. Other
                 # responses on a streaming op (auth/permission short-circuits,
                 # extra declared errors) are dispatched as ordinary JSON at
@@ -746,26 +768,13 @@ class OpenAPISchema(dict):
         )
         existing = media.get("schema")
         if existing is None or existing == schema:
+            self._response_unions.append(schema)
             media["schema"] = schema
             return
 
-        # Extend a declared code union only if all its branches and the
-        # framework response can still be distinguished by code.
-        if (
-            "oneOf" in existing
-            and existing.get("discriminator", {}).get("propertyName") == "code"
-            and existing.keys() - {"oneOf", "discriminator"} <= _UNION_ANNOTATIONS
-        ):
-            union = self._code_union([*existing["oneOf"], schema])
-            if union:
-                merged = {**existing, **union}
-                # Omit the generic title Pydantic gives the response wrapper.
-                if merged.get("title") == "Response":
-                    del merged["title"]
-                media["schema"] = merged
-                return
-        variants = [existing, schema]
-        media["schema"] = self._code_union(variants) or {"anyOf": variants}
+        combined = {"anyOf": [existing, schema]}
+        self._response_unions.append(combined)
+        media["schema"] = combined
 
     def _can_fail_to_read_body(self, operation: Operation, method: str) -> bool:
         """Whether the operation can answer a body it cannot read with a 400.
@@ -843,6 +852,7 @@ class OpenAPISchema(dict):
             remove_level=False,
             mode="serialization",
             schema_generator=ResponseJsonSchema,
+            error_response=True,
         )[0]
         if set(schema) == {"$ref"}:
             # A model that refers to itself is defined apart from its uses, and
@@ -915,63 +925,14 @@ class OpenAPISchema(dict):
                 message_schema.setdefault("examples", [message])
 
     def get_components(self) -> dict[str, Any]:
+        for schema in self._response_unions:
+            CodeUnion(self.schemas).apply(schema)
+        self._response_unions.clear()
         self._document_error_messages()
         result = {"schemas": self.schemas}
         if self.securitySchemes:
             result["securitySchemes"] = self.securitySchemes
         return result
-
-    def _code_union(self, variants: list[Any]) -> dict[str, Any] | None:
-        """Build a oneOf only for required, distinct constant string codes."""
-        mapping: dict[str, str] = {}
-        for variant in variants:
-            if not isinstance(variant, dict):
-                return None
-            ref = variant.get("$ref")
-            if not isinstance(ref, str):
-                return None
-            name = ref.rsplit("/", 1)[-1]
-            value = self._schema_const_property_value(self.schemas.get(name), "code")
-            if value is None or value in mapping:
-                return None
-            mapping[value] = ref
-
-        return {
-            "oneOf": variants,
-            "discriminator": {"propertyName": "code", "mapping": mapping},
-        }
-
-    def _schema_const_property_value(
-        self, schema: Any, property_name: str
-    ) -> str | None:
-        # Strings only: OpenAPI ``discriminator.mapping`` keys must be strings,
-        # so non-string consts/enums (e.g. integer codes) deliberately return
-        # None and the caller falls back to plain ``anyOf``.
-        if not isinstance(schema, dict) or property_name not in schema.get(
-            "required", []
-        ):
-            return None
-        properties = schema.get("properties")
-        if not isinstance(properties, dict):
-            return None
-        prop_schema = properties.get(property_name)
-        # Named literals and enums can live in a component. Hattori wraps
-        # references with defaults in a single-branch allOf.
-        prefix = REF_TEMPLATE.format(model="")
-        seen: set[str] = set()
-        while True:
-            match prop_schema:
-                case {"const": str(value)} | {"enum": [str(value)]}:
-                    return value
-                case {"$ref": str(ref)}:
-                    if not ref.startswith(prefix) or ref in seen:
-                        return None
-                    seen.add(ref)
-                    prop_schema = self.schemas.get(ref.removeprefix(prefix))
-                case {"allOf": [inner]}:
-                    prop_schema = inner
-                case _:
-                    return None
 
     def rename_schema_refs(self, value: Any, ref_renames: dict[str, str]) -> None:
         refs = {

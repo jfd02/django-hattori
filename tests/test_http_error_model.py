@@ -392,26 +392,26 @@ def test_code_discriminator_requires_both_codes_on_the_wire(
         assert "code" in document["components"]["schemas"]["DomainBody"]["required"]
 
 
-def test_code_union_keeps_annotations_when_framework_error_joins():
+@pytest.mark.parametrize("named", [False, True])
+def test_code_union_keeps_annotations_when_framework_error_joins(named):
     class Taken(Schema):
         code: Literal["taken"]
 
     class Reserved(Schema):
         code: Literal["reserved"]
 
-    class NameErrorResponse(
-        APIReturn[
-            Annotated[
-                Taken | Reserved,
-                Field(
-                    discriminator="code",
-                    title="Name errors",
-                    description="Name error",
-                    examples=[{"code": "reserved"}],
-                ),
-            ]
-        ]
-    ):
+    problems = Annotated[
+        Taken | Reserved,
+        Field(
+            discriminator="code",
+            title="Name errors",
+            description="Name error",
+            examples=[{"code": "reserved"}],
+        ),
+    ]
+    type Problems = problems
+
+    class NameErrorResponse(APIReturn[Problems if named else problems]):
         code = 400
 
     api = HattoriAPI()
@@ -428,6 +428,8 @@ def test_code_union_keeps_annotations_when_framework_error_joins():
 
     responses = document["paths"]["/api/items"]["post"]["responses"]
     schema = responses["400"]["content"]["application/json"]["schema"]
+    if named:
+        assert len(document["components"]["schemas"]["Problems"]["oneOf"]) == 2
     assert schema["title"] == "Name errors"
     assert schema["description"] == "Name error"
     assert schema["examples"] == [{"code": "reserved"}]
@@ -543,3 +545,51 @@ def test_defaulted_dataclass_code_follows_serialization(options):
     else:
         assert response.json() == {"code": "taken"}
         assert set(schema["discriminator"]["mapping"]) == {"taken", "malformed_body"}
+
+
+def test_nested_union_aliases_are_resolved_only_at_the_response_site():
+    class Taken(Schema):
+        code: Literal["taken"] = "taken"
+
+    class Reserved(Schema):
+        code: Literal["reserved"] = "reserved"
+
+    class Blocked(Schema):
+        code: Literal["blocked"] = "blocked"
+
+    type Pair[T] = T | Reserved
+    type Problems = Pair[Taken] | Blocked
+
+    class Bad(APIReturn[Annotated[Problems, Field(description="Name errors")]]):
+        code = 400
+
+    class Conflict(APIReturn[Pair[Taken]]):
+        code = 409
+
+    api = HattoriAPI()
+
+    @api.post("/items")
+    def create(request, item: Item) -> Bad | Conflict:
+        return Bad(Taken())
+
+    set_http_error_model(MalformedBody, status=400)
+    try:
+        document = export_contract(api)
+    finally:
+        set_http_error_model(None, status=400)
+
+    responses = document["paths"]["/api/items"]["post"]["responses"]
+    bad = responses["400"]["content"]["application/json"]["schema"]
+    conflict = responses["409"]["content"]["application/json"]["schema"]
+    assert bad["description"] == "Name errors"
+    assert set(bad["discriminator"]["mapping"]) == {
+        "taken",
+        "reserved",
+        "blocked",
+        "malformed_body",
+    }
+    assert set(conflict["discriminator"]["mapping"]) == {"taken", "reserved"}
+    components = document["components"]["schemas"]
+    pair = next(schema for key, schema in components.items() if key.startswith("Pair"))
+    assert "anyOf" in pair
+    assert "__hattori_defaulted_code__" not in str(document)
