@@ -460,7 +460,13 @@ class OpenAPISchema(dict):
         keyword = keywords.pop()
         if not isinstance(extra[keyword], list):
             return
-        if "$ref" in generated or "oneOf" in generated:
+        # Only a bare anyOf can be extended in place. Keep the original
+        # constraints together so they do not restrict the new alternatives.
+        if generated.keys() != {"anyOf"} and generated.keys() & {
+            "$ref",
+            "oneOf",
+            "anyOf",
+        }:
             original = generated.copy()
             generated.clear()
             generated["anyOf"] = [original]

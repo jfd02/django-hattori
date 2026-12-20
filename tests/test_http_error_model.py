@@ -752,7 +752,8 @@ def test_explicit_tag_can_be_omitted_by_the_response_serializer(nested):
     validate_response(document, "/api/items", response, method="post")
 
 
-def test_omitted_tag_preserves_union_and_sibling_constraints():
+@pytest.mark.parametrize("extend", [False, True])
+def test_omitted_tag_preserves_union_and_sibling_constraints(extend):
     class Taken(Schema):
         code: Literal["taken"] = "taken"
         name: str
@@ -775,13 +776,20 @@ def test_omitted_tag_preserves_union_and_sibling_constraints():
 
     api = HattoriAPI()
 
-    @api.get("/items", exclude_defaults=True)
+    alternative = {"type": "string"}
+    content = {"application/json": {"schema": {"anyOf": [alternative]}}}
+    extra = {"responses": {400: {"content": content}}} if extend else {}
+
+    @api.get("/items", exclude_defaults=True, openapi_extra=extra)
     def read(request) -> Bad:
         return Bad(Taken(name="item"))
 
     document = export_contract(api)
     response = document["paths"]["/api/items"]["get"]["responses"]["400"]
     schema = response["content"]["application/json"]["schema"]
+    if extend:
+        assert schema["anyOf"][1] == alternative
+        schema = schema["anyOf"][0]
     assert schema["anyOf"] == constraints
     assert {arm["$ref"] for arm in schema["allOf"][0]["anyOf"]} == {
         "#/components/schemas/Taken",
