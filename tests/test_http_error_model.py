@@ -7,14 +7,15 @@ handler published a 400 body it never sent.
 """
 
 from http import HTTPStatus
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
 import pytest
 from django.core.exceptions import BadRequest, PermissionDenied, SuspiciousOperation
 from django.http import Http404
 from openapi_contract import export_contract, validate_response
+from pydantic import Field
 
-from hattori import ApiError, HattoriAPI, HttpErrorBody, Schema
+from hattori import ApiError, APIReturn, HattoriAPI, HttpErrorBody, Schema
 from hattori.errors import (
     ConfigError,
     HttpError,
@@ -340,3 +341,89 @@ def test_duplicate_code_keeps_framework_error_separate():
 def test_invalid_http_status_is_refused(status):
     with pytest.raises(ConfigError, match="HTTP status"):
         set_http_error_model(MalformedBody, status=status)
+
+
+@pytest.mark.parametrize("omit_app_code", [False, True])
+@pytest.mark.parametrize("omit_framework_code", [False, True])
+def test_code_discriminator_requires_both_codes_on_the_wire(
+    omit_app_code, omit_framework_code
+):
+    class DomainBody(Schema):
+        code: Literal["name_taken"] = "name_taken"
+        message: str
+
+    class Taken(APIReturn[DomainBody]):
+        code = 400
+
+    class ConditionalBody(MalformedBody):
+        code: Literal["malformed_body"] = Field(
+            default="malformed_body", exclude_if=lambda value: value == "malformed_body"
+        )
+
+    api = HattoriAPI()
+
+    @api.post("/items", exclude_defaults=omit_app_code)
+    def create(request, item: Item) -> Item | Taken:
+        return Taken(DomainBody(message="Name taken"))
+
+    set_http_error_model(
+        ConditionalBody if omit_framework_code else MalformedBody, status=400
+    )
+    try:
+        document = export_contract(api)
+        client = TestClient(api)
+        taken = client.post("/items", json={"name": "taken"})
+        malformed = client.post("/items", body=b"{", content_type="application/json")
+    finally:
+        set_http_error_model(None, status=400)
+
+    for response, omitted in ((taken, omit_app_code), (malformed, omit_framework_code)):
+        assert ("code" not in response.json()) == omitted
+        validate_response(document, "/api/items", response, method="post")
+    responses = document["paths"]["/api/items"]["post"]["responses"]
+    schema = responses["400"]["content"]["application/json"]["schema"]
+    if omit_app_code or omit_framework_code:
+        assert "anyOf" in schema
+        assert "discriminator" not in schema
+    else:
+        assert schema["discriminator"]["propertyName"] == "code"
+        assert "code" in document["components"]["schemas"]["DomainBody"]["required"]
+
+
+def test_described_code_union_keeps_description_when_framework_error_joins():
+    class Taken(Schema):
+        code: Literal["taken"]
+
+    class Reserved(Schema):
+        code: Literal["reserved"]
+
+    class NameErrorResponse(
+        APIReturn[
+            Annotated[
+                Taken | Reserved, Field(discriminator="code", description="Name error")
+            ]
+        ]
+    ):
+        code = 400
+
+    api = HattoriAPI()
+
+    @api.post("/items")
+    def create(request, item: Item) -> Item | NameErrorResponse:
+        return NameErrorResponse(Taken(code="taken"))
+
+    set_http_error_model(MalformedBody, status=400)
+    try:
+        document = export_contract(api)
+    finally:
+        set_http_error_model(None, status=400)
+
+    responses = document["paths"]["/api/items"]["post"]["responses"]
+    schema = responses["400"]["content"]["application/json"]["schema"]
+    assert schema["description"] == "Name error"
+    assert len(schema["oneOf"]) == 3
+    assert set(schema["discriminator"]["mapping"]) == {
+        "taken",
+        "reserved",
+        "malformed_body",
+    }

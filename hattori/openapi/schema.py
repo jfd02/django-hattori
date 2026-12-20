@@ -46,7 +46,7 @@ CSRF_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
 
 
 class ResponseJsonSchema(HattoriGenerateJsonSchema):
-    """Apply an operation's omission rules to its response models only."""
+    """Describe the fields included when a response is serialized."""
 
     exclude_none = False
     exclude_defaults = False
@@ -80,6 +80,16 @@ class ResponseJsonSchema(HattoriGenerateJsonSchema):
                     and (self.exclude_defaults or self.exclude_unset)
                 ) or (self.exclude_none and self._allows_none(value_schema)):
                     required = False
+                elif (
+                    field["type"] == "model-field"
+                    and value_schema["type"] == "default"
+                    and field.get("serialization_exclude_if") is None
+                    and (self._get_alias_name(field, name) if self.by_alias else name)
+                    == "code"
+                ):
+                    # A defaulted discriminator is still sent. Keep this local
+                    # to model fields so optional TypedDict keys stay optional.
+                    required = True
             fields.append((name, required, field))
         return super()._named_required_fields_schema(fields)
 
@@ -719,10 +729,13 @@ class OpenAPISchema(dict):
         if (
             "oneOf" in existing
             and existing.get("discriminator", {}).get("propertyName") == "code"
-            and existing.keys() <= {"oneOf", "discriminator", "title"}
+            and existing.keys() <= {"oneOf", "discriminator", "title", "description"}
         ):
             variants = [*existing["oneOf"], schema]
-        media["schema"] = self._code_union(variants) or {"anyOf": [existing, schema]}
+        union = self._code_union(variants)
+        if union and "oneOf" in existing and "description" in existing:
+            union["description"] = existing["description"]
+        media["schema"] = union or {"anyOf": [existing, schema]}
 
     def _can_fail_to_read_body(self, operation: Operation, method: str) -> bool:
         """Whether the operation can answer a body it cannot read with a 400.
@@ -799,6 +812,7 @@ class OpenAPISchema(dict):
             by_alias=error_body_by_alias(model),
             remove_level=False,
             mode="serialization",
+            schema_generator=ResponseJsonSchema,
         )[0]
         if set(schema) == {"$ref"}:
             # A model that refers to itself is defined apart from its uses, and
@@ -878,7 +892,7 @@ class OpenAPISchema(dict):
         return result
 
     def _code_union(self, variants: list[Any]) -> dict[str, Any] | None:
-        """Build a discriminated oneOf only for distinct constant string codes."""
+        """Build a oneOf only for required, distinct constant string codes."""
         mapping: dict[str, str] = {}
         for variant in variants:
             if not isinstance(variant, dict):
@@ -903,7 +917,9 @@ class OpenAPISchema(dict):
         # Strings only: OpenAPI ``discriminator.mapping`` keys must be strings,
         # so non-string consts/enums (e.g. integer codes) deliberately return
         # None and the caller falls back to plain ``anyOf``.
-        if not isinstance(schema, dict):
+        if not isinstance(schema, dict) or property_name not in schema.get(
+            "required", []
+        ):
             return None
         properties = schema.get("properties")
         if not isinstance(properties, dict):

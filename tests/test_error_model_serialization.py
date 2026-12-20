@@ -7,7 +7,7 @@ alias or an excluded field cannot make it describe a body the API never sends.
 """
 
 import dataclasses
-from typing import Annotated, Any, Self, TypedDict
+from typing import Annotated, Any, NotRequired, Self, TypedDict
 
 import pytest
 from openapi_contract import export_contract, validate_response
@@ -596,3 +596,40 @@ def test_default_models_are_documented_as_before():
     assert schemas["ValidationErrorResponse"]["required"] == ["detail"]
     assert schemas["ValidationErrorDetail"]["required"] == ["loc", "msg", "type"]
     assert schemas["ValidationErrorDetail"]["additionalProperties"] is True
+
+
+def test_nested_typed_dict_keys_stay_optional_in_framework_errors():
+    class Extra(TypedDict):
+        reason: NotRequired[str]
+
+    class Problem(HttpErrorBody):
+        extra: Extra
+
+        @classmethod
+        def from_error(cls, error):
+            return cls(extra={})
+
+    class Invalid(ValidationErrorBody):
+        extra: Extra
+
+        @classmethod
+        def from_errors(cls, errors):
+            return cls(extra={})
+
+    original_http = get_http_error_model()
+    original_validation = get_validation_error_model()
+    set_http_error_model(Problem)
+    set_validation_error_model(Invalid)
+    try:
+        api = _api()
+        document = export_contract(api)
+        client = TestClient(api)
+        for response in (
+            client.post("/items", body=b"{", content_type="application/json"),
+            client.post("/items", json={}),
+        ):
+            assert response.json() == {"extra": {}}
+            validate_response(document, "/api/items", response, method="post")
+    finally:
+        set_http_error_model(original_http)
+        set_validation_error_model(original_validation)

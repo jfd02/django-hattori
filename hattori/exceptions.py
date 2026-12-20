@@ -83,10 +83,6 @@ class HttpErrorBody(pydantic.BaseModel):
         set_http_error_model(Problem)
     """
 
-    # The handler includes defaults, including a literal code used as a
-    # discriminator. Clients can rely on those fields being present.
-    model_config = pydantic.ConfigDict(json_schema_serialization_defaults_required=True)
-
     @classmethod
     def from_error(cls, error: HttpError) -> Self:
         """Build the response body from the :class:`HttpError` that was raised."""
@@ -166,8 +162,6 @@ class ValidationErrorBody(pydantic.BaseModel):
 
         set_validation_error_model(Problem)
     """
-
-    model_config = pydantic.ConfigDict(json_schema_serialization_defaults_required=True)
 
     @classmethod
     def from_errors(cls, errors: list[dict[str, Any]]) -> Self:

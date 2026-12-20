@@ -480,7 +480,7 @@ Type checkers accept the annotation but not a generator returned as `JSONL[Row]`
 
 ### Errors (semantic `HTTPError` bases)
 
-Subclass parameterized on a service enum member; the wire `code` is derived from `member.value`. The base class supplies the HTTP status, and OpenAPI emits a per-subclass error schema whose `code` field is `Literal[member.value]`. When errors share an HTTP status and each has a distinct constant string `code`, OpenAPI groups them in a single `oneOf` discriminated by `code`.
+Subclass parameterized on a service enum member; the wire `code` is derived from `member.value`. The base class supplies the HTTP status, and OpenAPI emits a per-subclass error schema whose `code` field is `Literal[member.value]`. When errors share an HTTP status and each requires a distinct constant string `code`, OpenAPI groups them in a single `oneOf` discriminated by `code`.
 
 | Base | Status |
 |---|---|
@@ -615,9 +615,9 @@ set_http_error_model(BadRequestBody, status=400)
 
 Here `get_http_error_model(400)` returns `BadRequestBody`, while `get_http_error_model(415)` and `get_http_error_model()` return `Problem`. Changing the fallback leaves overrides in place. Use `set_http_error_model(None, status=400)` to remove the override. Request validation still uses `set_validation_error_model` for its 422 responses.
 
-If an operation also declares a 400 with `code="name_taken"`, OpenAPI combines `name_taken` and `bad_request` in a single `oneOf` with a `code` discriminator. The same rule applies to authentication, permission and validation errors. If a code is missing, variable, duplicated or non-string, the framework response stays alongside the declared response in an `anyOf`.
+If an operation also declares a 400 with `code="name_taken"`, OpenAPI combines `name_taken` and `bad_request` in a single `oneOf` with a `code` discriminator. The same rule applies to authentication, permission and validation errors. If a code is optional, missing, variable, duplicated or non-string, the framework response stays alongside the declared response in an `anyOf`.
 
-Hattori dumps HTTP and validation error models in JSON mode for every renderer. OpenAPI describes that output, including field serializers, computed fields and exclusions. The default handlers include fields with defaults, so the serialization schema marks them as required by default. The model's `serialize_by_alias` setting controls field names throughout the body. Hattori rejects models that override `model_dump` because an override could produce a response that differs from the schema.
+Hattori dumps HTTP and validation error models in JSON mode for every renderer. OpenAPI describes that output, including field serializers, computed fields and exclusions. A model's defaulted `code` is required in the response schema when serialization always includes it. If `exclude_defaults`, `exclude_unset` or a field’s `exclude_if` can omit the code, Hattori skips the discriminator. The model's `serialize_by_alias` setting controls field names throughout the body. Hattori rejects models that override `model_dump` because an override could produce a response that differs from the schema.
 
 The following errors also use the model for their status and respect an `@api.exception_handler(HttpError)` override.
 
