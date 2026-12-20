@@ -32,7 +32,7 @@ from pydantic.json_schema import (
     JsonSchemaMode,
     JsonSchemaValue,
 )
-from pydantic_core import core_schema
+from pydantic_core import MISSING, core_schema
 
 if TYPE_CHECKING:
     from pydantic._internal._model_construction import ModelMetaclass
@@ -165,8 +165,9 @@ class HattoriGenerateJsonSchema(_SchemaNames):
         json_schema = self.generate_inner(schema["schema"])
 
         default = None
-        if "default" in schema and schema["default"] is not None:
-            default = self.encode_default(schema["default"])
+        value = schema.get("default")
+        if value is not None and value is not MISSING:
+            default = self.encode_default(value)
 
         if "$ref" in json_schema:
             result = {"allOf": [json_schema]}

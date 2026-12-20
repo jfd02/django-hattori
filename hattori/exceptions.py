@@ -65,8 +65,7 @@ class HttpErrorBody(pydantic.BaseModel):
 
     One model drives both sides of the contract: the default ``HttpError``
     handler builds the response by calling :meth:`from_error`, and OpenAPI
-    documents its schema as the 400 every operation with a request body can
-    return (a body that cannot be parsed raises ``HttpError(400)``). Subclass
+    documents its schema for the corresponding framework responses. Subclass
     it and install the subclass with :func:`set_http_error_model` to change the
     shape without the spec and the wire drifting apart. It is dumped in JSON
     mode, whatever the renderer, and by alias if its own config sets
@@ -99,27 +98,35 @@ class HttpErrorResponse(HttpErrorBody):
         return cls(detail=str(error))
 
 
-_http_error_model: type[HttpErrorBody] = HttpErrorResponse
+_http_error_models: dict[int | None, type[HttpErrorBody]] = {None: HttpErrorResponse}
 
 
-def set_http_error_model(model: type[HttpErrorBody]) -> None:
-    """Set the project-wide :class:`HttpError` response body model.
+def set_http_error_model(
+    model: type[HttpErrorBody] | None, *, status: int | None = None
+) -> None:
+    """Set the project-wide :class:`HttpError` body for one status or as a fallback.
 
-    Drives the OpenAPI schema of an unparseable request body's 400 and the
-    default ``HttpError`` handler together. Call once at startup, e.g. from an
-    ``AppConfig.ready()`` hook.
+    The default handler and OpenAPI use the same model. Setting the fallback
+    leaves status overrides in place. Pass ``None`` with a status to remove
+    its override and use the fallback again.
     """
+    if status is not None:
+        if not isinstance(status, int) or not 100 <= status <= 599:
+            raise ConfigError(f"{status!r} is not a valid HTTP status code.")
+        if model is None:
+            _http_error_models.pop(status, None)
+            return
     if not (isinstance(model, type) and issubclass(model, HttpErrorBody)):
         raise ConfigError(
             f"{model!r} must subclass hattori.HttpErrorBody and implement from_error()."
         )
     _refuse_model_dump_override(model)
-    global _http_error_model
-    _http_error_model = model
+    _http_error_models[status] = model
 
 
-def get_http_error_model() -> type[HttpErrorBody]:
-    return _http_error_model
+def get_http_error_model(status: int | None = None) -> type[HttpErrorBody]:
+    """Return the model for this status, or the project-wide fallback."""
+    return _http_error_models.get(status, _http_error_models[None])
 
 
 def _refuse_model_dump_override(model: type[pydantic.BaseModel]) -> None:

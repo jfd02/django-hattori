@@ -651,3 +651,160 @@ def test_sets_and_bytes_use_pydantic_json_serialization():
 )
 def test_existing_api_contracts(module):
     export_contract(import_module(f"tests.{module}").api)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_ordinary_code_field_keeps_shared_input_and_output_schema(nested):
+    class Coupon(Schema):
+        code: str = ""
+        percent: int
+
+    class Order(Schema):
+        coupon: Coupon
+
+    model = Order if nested else Coupon
+    api = HattoriAPI()
+
+    @api.post("/echo")
+    def echo(request, payload: model) -> model:
+        return payload
+
+    document = export_contract(api)
+    operation = document["paths"]["/api/echo"]["post"]
+    request = operation["requestBody"]["content"]["application/json"]["schema"]
+    response = operation["responses"]["200"]["content"]["application/json"]["schema"]
+    assert request == response == {"$ref": f"#/components/schemas/{model.__name__}"}
+    assert document["components"]["schemas"]["Coupon"]["required"] == ["percent"]
+
+
+def test_success_union_keeps_its_defaulted_code_discriminator():
+    class Ready(Schema):
+        code: Literal["ready"] = "ready"
+
+    class Pending(Schema):
+        code: Literal["pending"] = "pending"
+
+    api = HattoriAPI()
+
+    @api.get("/status")
+    def status(request) -> Ready | Pending:
+        return Ready()
+
+    document = export_contract(api)
+    response = document["paths"]["/api/status"]["get"]["responses"]["200"]
+    schema = response["content"]["application/json"]["schema"]
+    assert set(schema["discriminator"]["mapping"]) == {"ready", "pending"}
+    validate_response(document, "/api/status", TestClient(api).get("/status"))
+
+
+def test_only_union_branches_can_supply_discriminators():
+    class Coupon(Schema):
+        code: Literal["promo"] = "promo"
+        percent: int
+
+    class Order(Schema):
+        coupon: Coupon
+
+    class Receipt(Schema):
+        coupon: Coupon
+        order_id: int
+
+    api = HattoriAPI()
+
+    @api.post("/orders")
+    def echo(request, payload: Order) -> Order | Receipt:
+        return payload
+
+    document = export_contract(api)
+    operation = document["paths"]["/api/orders"]["post"]
+    request = resolve(
+        document,
+        operation["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+    )
+    response = operation["responses"]["200"]["content"]["application/json"]["schema"]
+    assert "discriminator" not in response
+    assert (
+        "code"
+        not in resolve(document, request["properties"]["coupon"]["$ref"])["required"]
+    )
+    for branch in response["anyOf"]:
+        model = resolve(document, branch["$ref"])
+        assert (
+            "code"
+            in resolve(document, model["properties"]["coupon"]["$ref"])["required"]
+        )
+    actual = TestClient(api).post("/orders", json={"coupon": {"percent": 10}})
+    assert actual.json()["coupon"]["code"] == "promo"
+    validate_response(document, "/api/orders", actual, method="post")
+
+
+def test_aliased_and_nullable_responses_keep_shared_model():
+    class Order(Schema):
+        code: Literal["order"] = "order"
+
+    class Other(Schema):
+        value: int
+
+    type Result = Order
+    api = HattoriAPI()
+
+    @api.post("/orders")
+    def create(request, order: Order) -> Order:
+        return order
+
+    @api.get("/current")
+    def current(request) -> Order | None:
+        return None
+
+    @api.get("/mixed")
+    def mixed(request) -> Order | Other:
+        return Order()
+
+    @api.get("/alias")
+    def alias(request) -> Result:
+        return Order()
+
+    class Pending(Schema):
+        code: Literal["pending"] = "pending"
+
+    @api.get("/status")
+    def status(request) -> Order | Pending:
+        return Order()
+
+    document = export_contract(api)
+    paths = document["paths"]
+
+    def response(path, method="get"):
+        return paths[f"/api/{path}"][method]["responses"]["200"]["content"][
+            "application/json"
+        ]["schema"]
+
+    order = response("orders", "post")
+    assert order in response("mixed")["anyOf"]
+    assert order in response("current")["anyOf"]
+    assert order in response("status")["oneOf"]
+    assert resolve(document, response("alias")["$ref"]) == resolve(
+        document, order["$ref"]
+    )
+
+
+@pytest.mark.parametrize("defaults_required", [False, True])
+def test_required_wire_name_is_unique_when_a_field_also_uses_that_alias(
+    defaults_required,
+):
+    class Out(Schema):
+        model_config = ConfigDict(
+            json_schema_serialization_defaults_required=defaults_required
+        )
+        kind: str = Field(serialization_alias="code")
+        code: Literal["ready"] = "ready"
+
+    api = HattoriAPI()
+
+    @api.get("/status", by_alias=True)
+    def status(request) -> Out:
+        return Out(kind="ready")
+
+    document = export_contract(api)
+    assert document["components"]["schemas"]["Out"]["required"] == ["code"]
+    validate_response(document, "/api/status", TestClient(api).get("/status"))

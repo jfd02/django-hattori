@@ -8,11 +8,16 @@ has no ``$ref`` to replace, so the supplied one ended up beside the union, in a
 schema that required a body to match both.
 """
 
-import pytest
-from openapi_contract import export_contract
+from typing import Annotated, Literal
 
-from hattori import ApiError, Body, HattoriAPI, Schema
+import pytest
+from openapi_contract import export_contract, validate_response
+from pydantic import Field
+
+from hattori import ApiError, APIReturn, Body, HattoriAPI, Schema, set_http_error_model
+from hattori.errors import HttpErrorResponse
 from hattori.security import HttpBearer
+from hattori.testing import TestClient
 
 ITEM = {"$ref": "#/components/schemas/Item"}
 BAD_TOKEN = {"$ref": "#/components/schemas/BadToken"}
@@ -160,3 +165,148 @@ def test_extra_without_a_ref_for_a_generated_body_is_merged_as_before(extra):
     if isinstance(operation["responses"][200], dict):
         generated = operation["responses"][200]["content"][JSON]["schema"]
         assert generated in (ITEM, True)
+
+
+def test_extra_any_of_extends_both_declared_and_framework_errors():
+    class Malformed(HttpErrorResponse):
+        code: Literal["malformed"] = "malformed"
+
+    class NameTaken(ApiError):
+        code = 400
+        error_code = "name_taken"
+
+    api = HattoriAPI()
+
+    @api.post("/items", openapi_extra=_response("400", {"anyOf": [ITEM]}))
+    def create(request, item: Item) -> Item | NameTaken:
+        return NameTaken()
+
+    set_http_error_model(Malformed, status=400)
+    try:
+        document = export_contract(api)
+        client = TestClient(api)
+        for response in (
+            client.post("/items", json={"name": "taken"}),
+            client.post("/items", body=b"{", content_type=JSON),
+        ):
+            validate_response(document, "/api/items", response, method="post")
+    finally:
+        set_http_error_model(None, status=400)
+
+    schema = _schema(document["paths"]["/api/items"]["post"], "400")
+    assert "oneOf" not in schema
+    assert ITEM in schema["anyOf"]
+
+
+@pytest.mark.parametrize("keyword", ["anyOf", "oneOf"])
+def test_extra_alternatives_participate_in_final_discriminator(keyword):
+    class First(ApiError):
+        code = 409
+        error_code = "first"
+
+    class Second(ApiError):
+        code = 409
+        error_code = "second"
+
+    class Third(ApiError):
+        code = 409
+        error_code = "third"
+
+    api = HattoriAPI()
+    ref = "#/components/schemas/Third"
+    extra = {keyword: [{"$ref": ref}], "x-extra": True, "type": "object"}
+    if keyword == "oneOf":
+        extra["discriminator"] = {"propertyName": "code", "mapping": {"third": ref}}
+
+    @api.get("/items", openapi_extra=_response(409, extra))
+    def read(request) -> First | Second:
+        return First()
+
+    @api.get("/others")
+    def others(request) -> Third:
+        return Third()
+
+    document = export_contract(api)
+    schema = _schema(document["paths"]["/api/items"]["get"], "409")
+    assert "anyOf" not in schema
+    assert schema["x-extra"] is True
+    assert schema["type"] == "object"
+    assert len(schema["oneOf"]) == 3
+    assert set(schema["discriminator"]["mapping"]) == {"first", "second", "third"}
+    validate_response(document, "/api/items", TestClient(api).get("/items"))
+
+
+def test_framework_error_combines_with_extra_alone():
+    class Malformed(HttpErrorResponse):
+        code: Literal["malformed"] = "malformed"
+
+    class Invalid(ApiError):
+        code = 400
+        error_code = "invalid"
+
+    api = HattoriAPI()
+    extra = _response(400, {"oneOf": [{"$ref": "#/components/schemas/Invalid"}]})
+
+    @api.post("/items", openapi_extra=extra)
+    def create(request, item: Item) -> Item:
+        return item
+
+    @api.get("/other")
+    def other(request) -> Invalid:
+        return Invalid()
+
+    set_http_error_model(Malformed, status=400)
+    try:
+        document = export_contract(api)
+    finally:
+        set_http_error_model(None, status=400)
+
+    schema = _schema(document["paths"]["/api/items"]["post"], "400")
+    assert set(schema["discriminator"]["mapping"]) == {"malformed", "invalid"}
+
+
+def test_extra_overlapping_alternative_keeps_explicit_union_grouped():
+    class First(Schema):
+        code: Literal["first"]
+
+    class Second(Schema):
+        code: Literal["second"]
+
+    class Conflict(APIReturn[Annotated[First | Second, Field(discriminator="code")]]):
+        code = 409
+
+    api = HattoriAPI()
+
+    @api.get("/items", openapi_extra=_response(409, {"oneOf": [{"type": "object"}]}))
+    def read(request) -> Conflict:
+        return Conflict(First(code="first"))
+
+    document = export_contract(api)
+    schema = _schema(document["paths"]["/api/items"]["get"], "409")
+    assert "discriminator" not in schema
+    assert len(schema["anyOf"][0]["oneOf"]) == 2
+    validate_response(document, "/api/items", TestClient(api).get("/items"))
+
+
+def test_success_and_extra_share_the_same_serialized_components():
+    class Ready(Schema):
+        code: Literal["ready"] = "ready"
+
+    class Pending(Schema):
+        code: Literal["pending"] = "pending"
+
+    api = HattoriAPI()
+    extra = _response(200, {"oneOf": [{"$ref": "#/components/schemas/Pending"}]})
+
+    @api.get("/status", openapi_extra=extra)
+    def status(request) -> Ready:
+        return Ready()
+
+    @api.get("/pending")
+    def pending(request) -> Pending:
+        return Pending()
+
+    document = export_contract(api)
+    schema = _schema(document["paths"]["/api/status"]["get"], "200")
+    assert set(schema["discriminator"]["mapping"]) == {"ready", "pending"}
+    assert _schema(document["paths"]["/api/pending"]["get"], "200") in schema["oneOf"]

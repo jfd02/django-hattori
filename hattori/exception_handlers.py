@@ -110,7 +110,7 @@ def _log_as_django_does(
 def _default_http_error(
     request: HttpRequest, exc: HttpError, api: HattoriAPI
 ) -> HttpResponse:
-    body = get_http_error_model().from_error(exc)
+    body = get_http_error_model(exc.status_code).from_error(exc)
     return _error_body_response(request, api, body, exc.status_code)
 
 

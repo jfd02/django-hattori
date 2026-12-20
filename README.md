@@ -480,7 +480,7 @@ Type checkers accept the annotation but not a generator returned as `JSONL[Row]`
 
 ### Errors (semantic `HTTPError` bases)
 
-Subclass parameterized on a service enum member; the wire `code` is derived from `member.value`. The base class supplies the HTTP status, and OpenAPI emits a per-subclass error schema whose `code` field is `Literal[member.value]`. Multiple errors with the same HTTP status are emitted as a `oneOf` discriminated by `code`.
+Subclass parameterized on a service enum member; the wire `code` is derived from `member.value`. The base class supplies the HTTP status, and OpenAPI emits a per-subclass error schema whose `code` field is `Literal[member.value]`. When errors share an HTTP status and each requires a distinct constant string `code`, OpenAPI groups them in a single `oneOf` discriminated by `code`.
 
 | Base | Status |
 |---|---|
@@ -584,10 +584,13 @@ The default is `{"detail": [{"loc": [...], "msg": ..., "type": ...}]}`. `loc` de
 
 ### `HttpError` responses
 
-`HttpError` is what the framework raises itself; a request body that can't be read — JSON that doesn't parse, a malformed multipart upload, a form past Django's upload limits — is an `HttpError(400)` when the operation is what reads it, and such an operation documents a 400. That is any operation with a JSON body, and one with form or file parameters on `POST`, the only method Django parses them for. On other methods `fix_request_files_middleware` parses multipart data before the API runs, and what it can't read is answered by Django, not by the API. That body is one model too: its schema is what OpenAPI documents, and its `from_error` is what the default handler sends.
+The default `HttpError` handler calls the configured model's `from_error` method to build the response. OpenAPI uses that same model wherever the framework can send the status. For example, an operation that reads JSON documents a 400 for malformed JSON. On `POST`, operations with form or file parameters also document a 400 for malformed multipart data or requests that exceed Django's upload limits. On other methods, `fix_request_files_middleware` parses multipart data before the API runs, so Django handles these failures.
+
+The default body is `{"detail": "<message>"}`. Use `set_http_error_model` to change the fallback for all statuses, then pass `status=` to override an individual status.
 
 ```python
 from http import HTTPStatus
+from typing import Literal
 from hattori import HttpErrorBody, set_http_error_model
 
 class Problem(HttpErrorBody):
@@ -598,14 +601,25 @@ class Problem(HttpErrorBody):
     def from_error(cls, error):
         return cls(code=HTTPStatus(error.status_code).name.lower(), message=str(error))
 
+class BadRequestBody(HttpErrorBody):
+    code: Literal["bad_request"] = "bad_request"
+    message: str
+
+    @classmethod
+    def from_error(cls, error):
+        return cls(message=str(error))
+
 set_http_error_model(Problem)   # e.g. from AppConfig.ready()
+set_http_error_model(BadRequestBody, status=400)
 ```
 
-The default is `{"detail": "<message>"}`.
+Here `get_http_error_model(400)` returns `BadRequestBody`, while `get_http_error_model(415)` and `get_http_error_model()` return `Problem`. Changing the fallback leaves overrides in place. Use `set_http_error_model(None, status=400)` to remove the override. Request validation still uses `set_validation_error_model` for its 422 responses.
 
-Both this model and the 422 one are dumped in JSON mode, whatever the renderer, and the spec describes that dump rather than the model's validation schema. So field serializers, computed fields and excluded fields are documented as they are sent. Fields go under their own names, or all of them under their aliases if the model's own config sets pydantic's `serialize_by_alias`; that one answer holds for everything inside the body. A model that overrides `model_dump` is refused when it is installed: the body is sent as pydantic's serializer writes it, which an override has no say in.
+If an operation also declares a 400 with `code="name_taken"`, OpenAPI combines `name_taken` and `bad_request` in a single `oneOf` with a `code` discriminator. Hattori also recognizes constant codes declared through named `Literal` aliases and single-member string enums. The same rule applies to authentication, permission and validation errors. Hattori considers alternatives added through `openapi_extra` before building the discriminator. If a code is optional, missing, variable, duplicated or non-string, the framework response stays alongside the declared response in an `anyOf`.
 
-Every error the API answers on your behalf is an `HttpError` too, so it takes the same body and the same `@api.exception_handler(HttpError)` override:
+Hattori dumps HTTP and validation error models in JSON mode for every renderer. OpenAPI describes that output, including field serializers, computed fields and exclusions. A defaulted constant string `code` is required in the output schema whenever serialization always includes it. That field may still be optional in requests, so the same Python model can have separate input and output schemas. If the field allows Pydantic’s `MISSING` sentinel or serialization settings can omit the code, Hattori skips the discriminator. The model's `serialize_by_alias` setting controls field names throughout the body. Hattori rejects models that override `model_dump` because an override could produce a response that differs from the schema.
+
+The following errors also use the model for their status and respect an `@api.exception_handler(HttpError)` override.
 
 | Raised or requested | Answer |
 | --- | --- |
