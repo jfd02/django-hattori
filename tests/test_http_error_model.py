@@ -15,7 +15,7 @@ import pytest
 from django.core.exceptions import BadRequest, PermissionDenied, SuspiciousOperation
 from django.http import Http404
 from openapi_contract import export_contract, validate_response
-from pydantic import MISSING, Field
+from pydantic import MISSING, ConfigDict, Field
 
 from hattori import ApiError, APIReturn, HattoriAPI, HttpErrorBody, Schema
 from hattori.errors import (
@@ -592,4 +592,96 @@ def test_nested_union_aliases_are_resolved_only_at_the_response_site():
     components = document["components"]["schemas"]
     pair = next(schema for key, schema in components.items() if key.startswith("Pair"))
     assert "anyOf" in pair
-    assert "__hattori_defaulted_code__" not in str(document)
+
+
+def test_explicit_required_codes_are_preserved_once():
+    class Malformed(HttpErrorBody):
+        model_config = ConfigDict(json_schema_extra={"required": ["code"]})
+        code: Literal["malformed"] = "malformed"
+
+        @classmethod
+        def from_error(cls, error):
+            return cls()
+
+    class TakenBody(Schema):
+        model_config = ConfigDict(json_schema_extra={"required": ["code"]})
+        code: Literal["taken"] = "taken"
+
+    class Taken(APIReturn[TakenBody]):
+        code = 400
+
+    api = HattoriAPI()
+
+    @api.post("/items")
+    def create(request, item: Item) -> Item | Taken:
+        return Taken(TakenBody())
+
+    set_http_error_model(Malformed, status=400)
+    try:
+        document = export_contract(api)
+    finally:
+        set_http_error_model(None, status=400)
+
+    for name in ("Malformed", "TakenBody"):
+        assert document["components"]["schemas"][name]["required"] == ["code"]
+
+
+def test_constraints_beside_a_union_reference_stay_in_force():
+    class Taken(Schema):
+        code: Literal["taken"]
+        value: int
+
+    class Reserved(Schema):
+        code: Literal["reserved"]
+        value: int
+
+    type Problems = Taken | Reserved
+    constraints = [
+        {"properties": {"value": {"minimum": 4}}},
+        {"properties": {"value": {"maximum": 1}}},
+    ]
+
+    class Conflict(
+        APIReturn[Annotated[Problems, Field(json_schema_extra={"anyOf": constraints})]]
+    ):
+        code = 409
+
+    api = HattoriAPI()
+
+    @api.get("/items")
+    def items(request) -> Conflict:
+        return Conflict(Taken(code="taken", value=4))
+
+    document = export_contract(api)
+    responses = document["paths"]["/api/items"]["get"]["responses"]
+    schema = responses["409"]["content"]["application/json"]["schema"]
+    assert schema["$ref"] == "#/components/schemas/Problems"
+    assert schema["anyOf"] == constraints
+    validate_response(document, "/api/items", TestClient(api).get("/items"))
+
+
+def test_alias_of_one_branch_keeps_its_own_description():
+    class Taken(Schema):
+        code: Literal["taken"]
+
+    class Reserved(Schema):
+        code: Literal["reserved"]
+
+    type Result = Taken
+
+    class Conflict(
+        APIReturn[Annotated[Result, Field(description="Name taken")] | Reserved]
+    ):
+        code = 409
+
+    api = HattoriAPI()
+
+    @api.get("/items")
+    def read(request) -> Conflict:
+        return Conflict(Taken(code="taken"))
+
+    document = export_contract(api)
+    responses = document["paths"]["/api/items"]["get"]["responses"]
+    schema = responses["409"]["content"]["application/json"]["schema"]
+    assert "description" not in schema
+    assert schema["oneOf"][0]["description"] == "Name taken"

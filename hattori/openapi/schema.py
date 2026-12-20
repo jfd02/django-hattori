@@ -6,7 +6,7 @@ from http.client import responses as _stdlib_responses
 from typing import TYPE_CHECKING, Any, get_args, get_origin
 
 from pydantic.fields import FieldInfo
-from pydantic.json_schema import JsonSchemaMode, models_json_schema
+from pydantic.json_schema import JsonRef, JsonSchemaMode, models_json_schema
 from pydantic_core import MISSING, core_schema
 
 from hattori.compatibility.util import UNION_TYPES
@@ -19,8 +19,8 @@ from hattori.errors import (
     get_http_error_model,
     get_validation_error_model,
 )
-from hattori.openapi.response_unions import DEFAULTED_CODE, CodeUnion
 from hattori.openapi.response_unions import REF_TEMPLATE as REF_TEMPLATE
+from hattori.openapi.response_unions import CodeUnion, constant_string
 from hattori.operation import Operation
 from hattori.params.models import FormModel, ParamModel, TModels, _MultiPartBodyModel
 from hattori.schema import CoreSchemaField, HattoriGenerateJsonSchema
@@ -97,9 +97,16 @@ class ResponseJsonSchema(HattoriGenerateJsonSchema):
                     defaulted_code = not required
             fields.append((name, required, field))
         result = super()._named_required_fields_schema(fields)
-        if defaulted_code:
-            result[DEFAULTED_CODE] = True
+        if defaulted_code and "code" not in result.get("required", ()):
+            code = result["properties"].get("code")
+            if constant_string(code, self._resolve_definition) is not None:
+                result.setdefault("required", []).append("code")
         return result
+
+    def _resolve_definition(self, ref: str) -> Any:
+        if ref not in self.json_to_defs_refs:
+            return None
+        return self.get_schema_from_definitions(JsonRef(ref))
 
     def _can_omit_value(
         self, schema: core_schema.CoreSchema, seen_refs: frozenset[str] = frozenset()
@@ -560,7 +567,6 @@ class OpenAPISchema(dict):
         mode: JsonSchemaMode = "validation",
         ref_name_suffix: str = "",
         error_models: tuple[type[ErrorBody], ...] = (),
-        error_response: bool = False,
         schema_generator: type[HattoriGenerateJsonSchema] = HattoriGenerateJsonSchema,
     ) -> tuple[dict[str, Any], bool]:
         error_refs: dict[type[ErrorBody], str] = {}
@@ -589,14 +595,6 @@ class OpenAPISchema(dict):
                 schema_generator=schema_generator,
                 mode=mode,
             ).copy()
-
-        if issubclass(schema_generator, ResponseJsonSchema):
-            # Resolve candidates against this model's local definitions before
-            # the collision-aware component registry compares their schemas.
-            response = schema["properties"]["response"] if remove_level else schema
-            CodeUnion(schema.get("$defs", {})).require_codes(response, error_response)
-            for node in schema_nodes(schema):
-                node.pop(DEFAULTED_CODE, None)
 
         # move Schemas from definitions
         if schema.get("$defs"):
@@ -702,7 +700,6 @@ class OpenAPISchema(dict):
                     ref_name_suffix=ref_name_suffix,
                     schema_generator=generator,
                     error_models=tuple(self._error_body_models(annotation)),
-                    error_response=status >= 400,
                 )[0]
                 if "anyOf" in schema or "oneOf" in schema or "$ref" in schema:
                     self._response_unions.append(schema)
@@ -852,7 +849,6 @@ class OpenAPISchema(dict):
             remove_level=False,
             mode="serialization",
             schema_generator=ResponseJsonSchema,
-            error_response=True,
         )[0]
         if set(schema) == {"$ref"}:
             # A model that refers to itself is defined apart from its uses, and

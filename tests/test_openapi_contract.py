@@ -716,10 +716,26 @@ def test_only_union_branches_can_supply_discriminators():
         return payload
 
     document = export_contract(api)
-    schemas = document["components"]["schemas"]
-    assert schemas["Coupon"]["required"] == ["percent"]
-    assert "Coupon_2" not in schemas
-    assert "Order_2" not in schemas
+    operation = document["paths"]["/api/orders"]["post"]
+    request = resolve(
+        document,
+        operation["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+    )
+    response = operation["responses"]["200"]["content"]["application/json"]["schema"]
+    assert "discriminator" not in response
+    assert (
+        "code"
+        not in resolve(document, request["properties"]["coupon"]["$ref"])["required"]
+    )
+    for branch in response["anyOf"]:
+        model = resolve(document, branch["$ref"])
+        assert (
+            "code"
+            in resolve(document, model["properties"]["coupon"]["$ref"])["required"]
+        )
+    actual = TestClient(api).post("/orders", json={"coupon": {"percent": 10}})
+    assert actual.json()["coupon"]["code"] == "promo"
+    validate_response(document, "/api/orders", actual, method="post")
 
 
 def test_aliased_and_nullable_responses_keep_shared_model():
@@ -748,7 +764,41 @@ def test_aliased_and_nullable_responses_keep_shared_model():
     def alias(request) -> Result:
         return Order()
 
+    class Pending(Schema):
+        code: Literal["pending"] = "pending"
+
+    @api.get("/status")
+    def status(request) -> Order | Pending:
+        return Order()
+
     document = export_contract(api)
-    schemas = document["components"]["schemas"]
-    assert "Order_2" not in schemas
-    assert "required" not in schemas["Order"]
+    paths = document["paths"]
+
+    def response(path, method="get"):
+        return paths[f"/api/{path}"][method]["responses"]["200"]["content"][
+            "application/json"
+        ]["schema"]
+
+    order = response("orders", "post")
+    assert order in response("mixed")["anyOf"]
+    assert order in response("current")["anyOf"]
+    assert order in response("status")["oneOf"]
+    assert resolve(document, response("alias")["$ref"]) == resolve(
+        document, order["$ref"]
+    )
+
+
+def test_required_wire_name_is_unique_when_a_field_also_uses_that_alias():
+    class Out(Schema):
+        kind: str = Field(serialization_alias="code")
+        code: Literal["ready"] = "ready"
+
+    api = HattoriAPI()
+
+    @api.get("/status", by_alias=True)
+    def status(request) -> Out:
+        return Out(kind="ready")
+
+    document = export_contract(api)
+    assert document["components"]["schemas"]["Out"]["required"] == ["code"]
+    validate_response(document, "/api/status", TestClient(api).get("/status"))

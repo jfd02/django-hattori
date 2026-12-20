@@ -286,3 +286,27 @@ def test_extra_overlapping_alternative_keeps_explicit_union_grouped():
     assert "discriminator" not in schema
     assert len(schema["anyOf"][0]["oneOf"]) == 2
     validate_response(document, "/api/items", TestClient(api).get("/items"))
+
+
+def test_success_and_extra_share_the_same_serialized_components():
+    class Ready(Schema):
+        code: Literal["ready"] = "ready"
+
+    class Pending(Schema):
+        code: Literal["pending"] = "pending"
+
+    api = HattoriAPI()
+    extra = _response(200, {"oneOf": [{"$ref": "#/components/schemas/Pending"}]})
+
+    @api.get("/status", openapi_extra=extra)
+    def status(request) -> Ready:
+        return Ready()
+
+    @api.get("/pending")
+    def pending(request) -> Pending:
+        return Pending()
+
+    document = export_contract(api)
+    schema = _schema(document["paths"]["/api/status"]["get"], "200")
+    assert set(schema["discriminator"]["mapping"]) == {"ready", "pending"}
+    assert _schema(document["paths"]["/api/pending"]["get"], "200") in schema["oneOf"]

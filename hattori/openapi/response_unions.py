@@ -1,5 +1,6 @@
 """Build code discriminators from the actual serialized response alternatives."""
 
+from collections.abc import Callable
 from typing import Any
 
 # Documentation can be carried over from an inner union. Constraints must
@@ -14,12 +15,24 @@ _ANNOTATIONS = frozenset({
     "writeOnly",
 })
 
-# Pydantic resolves component names after it visits individual fields.
-# This temporary marker travels with the model until that point.
-DEFAULTED_CODE = "__hattori_defaulted_code__"
-
 REF_TEMPLATE = "#/components/schemas/{model}"
 _PREFIX = REF_TEMPLATE.format(model="")
+
+
+def constant_string(schema: Any, resolve: Callable[[str], Any]) -> str | None:
+    """Read a literal or a single-member string enum, including named aliases."""
+    seen: set[str] = set()
+    while True:
+        match schema:
+            case {"const": str(value)} | {"enum": [str(value)]}:
+                return value
+            case {"$ref": str(ref)} if ref not in seen:
+                seen.add(ref)
+                schema = resolve(ref)
+            case {"allOf": [inner]}:
+                schema = inner
+            case _:
+                return None
 
 
 class CodeUnion:
@@ -30,7 +43,6 @@ class CodeUnion:
         self.branches: list[dict[str, Any]] = []
         self.mapping: dict[str, str] = {}
         self.annotations: dict[str, Any] = {}
-        self._defaulted: list[dict[str, Any]] = []
 
     def _resolve(self, ref: str) -> Any:
         if ref.startswith(_PREFIX):
@@ -38,21 +50,9 @@ class CodeUnion:
         return None
 
     def _code(self, schema: dict[str, Any]) -> str | None:
-        if "code" not in schema.get("required", []) and not schema.get(DEFAULTED_CODE):
+        if "code" not in schema.get("required", []):
             return None
-        prop = schema.get("properties", {}).get("code")
-        seen: set[str] = set()
-        while True:
-            match prop:
-                case {"const": str(value)} | {"enum": [str(value)]}:
-                    return value
-                case {"$ref": str(ref)} if ref not in seen:
-                    seen.add(ref)
-                    prop = self._resolve(ref)
-                case {"allOf": [inner]}:
-                    prop = inner
-                case _:
-                    return None
+        return constant_string(schema.get("properties", {}).get("code"), self._resolve)
 
     def _record_annotations(self, node: dict[str, Any]) -> None:
         for key, value in node.items():
@@ -63,6 +63,7 @@ class CodeUnion:
         if not isinstance(branch, dict):
             return False
         node = branch
+        aliases = []
         while isinstance(node.get("$ref"), str):
             ref = node["$ref"]
             definition = self._resolve(ref)
@@ -75,12 +76,10 @@ class CodeUnion:
                     return False
                 self.mapping[code] = branch["$ref"]
                 self.branches.append(branch)
-                if definition.get(DEFAULTED_CODE):
-                    self._defaulted.append(definition)
                 return True
             if node.keys() - {"$ref"} - _ANNOTATIONS:
                 return False
-            self._record_annotations(node)
+            aliases.append(node)
             node = definition
 
         keyword = "oneOf" if "oneOf" in node else "anyOf"
@@ -91,11 +90,19 @@ class CodeUnion:
         variants = node.get(keyword)
         if not isinstance(variants, list) or not variants:
             return False
+        # A leaf's annotations stay on its own reference. Only annotations
+        # of unions being flattened move to the combined response.
+        for alias in aliases:
+            self._record_annotations(alias)
         self._record_annotations(node)
         return all(self._collect(child, seen) for child in variants)
 
     def _collect_response(self, schema: dict[str, Any]) -> bool:
         """Root constraints stay in place. Only nested unions are flattened."""
+        # Sibling keywords are conjunctive. Replacing any of these with
+        # another union would silently drop part of the response contract.
+        if len(schema.keys() & {"$ref", "anyOf", "oneOf"}) != 1:
+            return False
         if schema.get("discriminator", {}).get("propertyName", "code") != "code":
             return False
         if "$ref" in schema:
@@ -106,18 +113,6 @@ class CodeUnion:
             and variants
             and all(self._collect(child, frozenset()) for child in variants)
         )
-
-    def require_codes(self, schema: dict[str, Any], error: bool) -> None:
-        """Make defaulted codes required only for actual discriminator candidates.
-
-        A single error body can join another response of that status later.
-        A successful response needs multiple distinguishable alternatives.
-        """
-        if error and schema.get(DEFAULTED_CODE) and self._code(schema) is not None:
-            schema.setdefault("required", []).append("code")
-        elif self._collect_response(schema) and (error or len(self.branches) > 1):
-            for definition in self._defaulted:
-                definition.setdefault("required", []).append("code")
 
     def apply(self, schema: dict[str, Any]) -> None:
         """Change the response only if the entire union can be discriminated."""
