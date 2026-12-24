@@ -3,7 +3,7 @@
 from typing import ClassVar
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from hattori import ApiError, APIReturn, ErrorBody, HattoriAPI, Schema
 from hattori.http_errors import get_default_error_body, set_default_error_body
@@ -337,6 +337,122 @@ def test_apierror_body_kwarg_inherited_from_intermediate():
         "message": "wait",
         "retry_after": 1,
     }
+
+
+class SlowDown(ApiError):
+    code = 429
+    error_code = "slow_down"
+    message = "Slow down"
+
+
+class SlowDownWithWait(SlowDown, body=RetryableBody):
+    """Declares a body, and takes its error_code from the class above."""
+
+
+def test_apierror_body_kwarg_with_inherited_error_code_is_sent():
+    retry_api = HattoriAPI()
+
+    @retry_api.get("/retry")
+    def view(request) -> UserOut | SlowDownWithWait:
+        return SlowDownWithWait(retry_after=30)
+
+    r = TestClient(retry_api).get("/retry")
+    assert r.status_code == 429
+    assert r.json() == {
+        "code": "slow_down",
+        "message": "Slow down",
+        "retry_after": 30,
+    }
+
+
+def test_apierror_body_kwarg_with_inherited_error_code_requires_its_fields():
+    with pytest.raises(ValidationError) as exc_info:
+        SlowDownWithWait()
+    assert [(e["type"], e["loc"]) for e in exc_info.value.errors()] == [
+        ("missing", ("retry_after",))
+    ]
+
+
+def test_apierror_body_kwarg_with_inherited_error_code_is_documented():
+    retry_api = HattoriAPI()
+
+    @retry_api.get("/retry")
+    def view(request) -> UserOut | SlowDownWithWait:
+        return SlowDownWithWait(retry_after=30)
+
+    schema = retry_api.get_openapi_schema()
+    body_429 = schema["paths"]["/api/retry"]["get"]["responses"][429]["content"][
+        "application/json"
+    ]["schema"]
+    assert body_429["$ref"] == "#/components/schemas/SlowDownWithWait"
+    body_schema = schema["components"]["schemas"]["SlowDownWithWait"]
+    assert body_schema["properties"]["code"]["const"] == "slow_down"
+    assert body_schema["properties"]["retry_after"]["type"] == "integer"
+    assert "retry_after" in body_schema["required"]
+
+
+def test_apierror_body_kwarg_with_inherited_error_code_leaves_parent_body_alone():
+    """The body is the declaring class's own: the parent keeps the one it had,
+    and a class below that declares neither shares the nearest."""
+
+    class Parent(ApiError):
+        code = 429
+        error_code = "slow_down"
+        message = "Slow down"
+
+    parent_body = Parent.body_schema()
+
+    class WithWait(Parent, body=RetryableBody):
+        pass
+
+    class Reworded(WithWait):
+        message = "Wait a moment"
+
+    assert WithWait.body_schema() is not parent_body
+    assert Reworded.body_schema() is WithWait.body_schema()
+    assert Reworded(retry_after=1).value.model_dump() == {
+        "code": "slow_down",
+        "message": "Wait a moment",
+        "retry_after": 1,
+    }
+
+    assert Parent.body_schema() is parent_body
+    assert set(parent_body.model_fields) == {"code", "message"}
+    assert Parent().value.model_dump() == {
+        "code": "slow_down",
+        "message": "Slow down",
+    }
+
+
+def test_apierror_body_kwarg_with_inherited_error_code_beside_its_parent():
+    """The two share a code, so the schema offers both without a discriminator,
+    and each is still sent with its own body."""
+    retry_api = HattoriAPI()
+
+    @retry_api.get("/retry/{wait}")
+    def view(request, wait: int) -> UserOut | SlowDown | SlowDownWithWait:
+        return SlowDownWithWait(retry_after=wait) if wait else SlowDown()
+
+    retry_client = TestClient(retry_api)
+    assert retry_client.get("/retry/0").json() == {
+        "code": "slow_down",
+        "message": "Slow down",
+    }
+    assert retry_client.get("/retry/30").json() == {
+        "code": "slow_down",
+        "message": "Slow down",
+        "retry_after": 30,
+    }
+
+    schema = retry_api.get_openapi_schema()
+    body_429 = schema["paths"]["/api/retry/{wait}"]["get"]["responses"][429]["content"][
+        "application/json"
+    ]["schema"]
+    assert body_429["anyOf"] == [
+        {"$ref": "#/components/schemas/SlowDown"},
+        {"$ref": "#/components/schemas/SlowDownWithWait"},
+    ]
+    assert "discriminator" not in body_429
 
 
 def test_apierror_uses_module_level_default_body():

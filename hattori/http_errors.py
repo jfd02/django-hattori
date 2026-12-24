@@ -169,7 +169,7 @@ def narrowed_error_body(error: type, error_code: str) -> type[ErrorBody]:
     return body
 
 
-# The body of each error class that declares a code, once it has been needed.
+# The body of each error class that has its own, once it has been needed.
 _narrowed_bodies: dict[type, type[ErrorBody]] = {}
 
 
@@ -197,7 +197,7 @@ class ApiError(APIReturn[ErrorBody]):
     Every subclass that declares an ``error_code`` gets a body model of its own
     whose ``code`` is narrowed to ``Literal["<error_code>"]``, so a generated
     client can discriminate on it. To extend the body with extra fields, pass a
-    ``body=`` base::
+    ``body=`` base, on that class or on a subclass that inherits its code::
 
         class RateLimited(ApiError, body=RetryableErrorBody):
             code = 429
@@ -230,17 +230,23 @@ class ApiError(APIReturn[ErrorBody]):
     def body_schema(cls) -> type[ErrorBody]:
         """The body model this error answers with.
 
-        A class that declares an ``error_code`` has a body of its own, narrowed
-        to that code. One that declares none, such as an abstract intermediate
-        that just pins ``code``, answers with the body of the nearest class
-        above it that does, and with a plain :class:`ErrorBody` if there is none.
+        A class that declares an ``error_code`` or a ``body=`` has a body of its
+        own, narrowed to its ``error_code``, declared or inherited. One that
+        declares neither answers with the body of the nearest class above it
+        that does. One with no ``error_code`` even to inherit, such as an
+        abstract intermediate, answers with a plain :class:`ErrorBody`.
 
         The body is built the first time it is asked for, from the nearest
         ``body=`` or else the default body in force then, and is that class's
         body from then on: everything that has seen it agrees.
         """
         for klass in cls.__mro__:
-            if issubclass(klass, ApiError) and "error_code" in vars(klass):
+            if not issubclass(klass, ApiError) or not hasattr(klass, "error_code"):
+                continue
+            if (
+                "error_code" in vars(klass)
+                or vars(klass).get("__hattori_response_body_base__") is not None
+            ):
                 body = _narrowed_bodies.get(klass)
                 if body is None:
                     # Threads that ask together may each build one. The first
