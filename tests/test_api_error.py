@@ -455,6 +455,47 @@ def test_apierror_body_kwarg_with_inherited_error_code_beside_its_parent():
     assert "discriminator" not in body_429
 
 
+def test_apierror_error_code_and_body_from_different_parents():
+    """Neither parent's body fits: one has the wrong code, the other lacks the
+    field. The class has one of its own, which those below it share."""
+
+    class QuotaExceeded(SlowDown):
+        error_code = "quota_exceeded"
+
+    class QuotaWithWait(SlowDownWithWait, QuotaExceeded):
+        pass
+
+    class Reworded(QuotaWithWait):
+        message = "Quota used up"
+
+    assert QuotaWithWait(retry_after=30).value.model_dump() == {
+        "code": "quota_exceeded",
+        "message": "Slow down",
+        "retry_after": 30,
+    }
+    assert QuotaWithWait.body_schema().__name__ == "QuotaWithWait"
+    assert Reworded.body_schema() is QuotaWithWait.body_schema()
+    assert SlowDownWithWait(retry_after=1).value.code == "slow_down"
+    assert set(QuotaExceeded.body_schema().model_fields) == {"code", "message"}
+
+
+@pytest.mark.parametrize("mixin_first", [True, False])
+def test_apierror_body_from_a_parent_without_an_error_code(mixin_first):
+    class Retryable(ApiError, body=RetryableBody):
+        pass
+
+    bases = (Retryable, SlowDown) if mixin_first else (SlowDown, Retryable)
+    Mixed = type("Mixed", bases, {})
+
+    assert Mixed(retry_after=30).value.model_dump() == {
+        "code": "slow_down",
+        "message": "Slow down",
+        "retry_after": 30,
+    }
+    with pytest.raises(ValidationError):
+        Mixed()
+
+
 def test_apierror_uses_module_level_default_body():
     class DefaultBody(ErrorBody):
         request_id: str

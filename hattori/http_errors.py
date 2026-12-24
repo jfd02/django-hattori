@@ -173,6 +173,16 @@ def narrowed_error_body(error: type, error_code: str) -> type[ErrorBody]:
 _narrowed_bodies: dict[type, type[ErrorBody]] = {}
 
 
+def _body_declared_by(cls: type) -> tuple[type | None, type | None]:
+    """The classes ``cls`` takes its ``error_code`` and its ``body=`` from."""
+
+    def nearest(name: str) -> type | None:
+        declaring = (k for k in cls.__mro__ if vars(k).get(name) is not None)
+        return next(declaring, None)
+
+    return nearest("error_code"), nearest("__hattori_response_body_base__")
+
+
 class ApiError(APIReturn[ErrorBody]):
     """Default error-response base.
 
@@ -231,30 +241,28 @@ class ApiError(APIReturn[ErrorBody]):
         """The body model this error answers with.
 
         A class that declares an ``error_code`` or a ``body=`` has a body of its
-        own, narrowed to its ``error_code``, declared or inherited. One that
-        declares neither answers with the body of the nearest class above it
-        that does. One with no ``error_code`` even to inherit, such as an
+        own, narrowed to its ``error_code``, declared or inherited. So does one
+        that inherits the two from different parents. Any other shares its
+        parent's body. One with no ``error_code`` even to inherit, such as an
         abstract intermediate, answers with a plain :class:`ErrorBody`.
 
         The body is built the first time it is asked for, from the nearest
         ``body=`` or else the default body in force then, and is that class's
         body from then on: everything that has seen it agrees.
         """
-        for klass in cls.__mro__:
-            if not issubclass(klass, ApiError) or not hasattr(klass, "error_code"):
-                continue
-            if (
-                "error_code" in vars(klass)
-                or vars(klass).get("__hattori_response_body_base__") is not None
-            ):
-                body = _narrowed_bodies.get(klass)
-                if body is None:
-                    # Threads that ask together may each build one. The first
-                    # in is the one all of them are handed.
-                    built = narrowed_error_body(klass, klass.error_code)
-                    body = _narrowed_bodies.setdefault(klass, built)
-                return body
-        return ErrorBody
+        body = _narrowed_bodies.get(cls)
+        if body is not None:
+            return body
+        if not hasattr(cls, "error_code"):
+            return ErrorBody
+        declared_by = _body_declared_by(cls)
+        for base in cls.__bases__:
+            if issubclass(base, ApiError) and _body_declared_by(base) == declared_by:
+                return base.body_schema()
+        # Threads that ask together may each build one. The first in is the
+        # one all of them are handed.
+        built = narrowed_error_body(cls, cls.error_code)
+        return _narrowed_bodies.setdefault(cls, built)
 
     def __init__(self, message: str | None = None, **body_fields: Any) -> None:
         body_type = self.body_schema()
