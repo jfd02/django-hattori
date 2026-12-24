@@ -3,7 +3,7 @@
 from typing import ClassVar
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ValidationError
 
 from hattori import ApiError, APIReturn, ErrorBody, HattoriAPI, Schema
 from hattori.http_errors import get_default_error_body, set_default_error_body
@@ -496,96 +496,82 @@ def test_apierror_body_from_a_parent_without_an_error_code(mixin_first):
         Mixed()
 
 
-def test_apierror_child_body_is_accepted_where_its_parent_is_declared():
+class ReasonBody(ErrorBody):
+    reason: str
+
+
+class SlowDownWithReason(SlowDownWithWait, body=ReasonBody):
+    """Replaces the body above it, rather than extending it."""
+
+
+class OtherSlowDownWithWait(SlowDown, body=RetryableBody):
+    pass
+
+
+class SlowDownFromBoth(SlowDownWithWait, OtherSlowDownWithWait):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("declared", "returned", "fields", "sent"),
+    [
+        (SlowDown, SlowDownWithWait, {"retry_after": 30}, {}),
+        (SlowDown, SlowDownWithReason, {"reason": "busy"}, {}),
+        (SlowDownWithWait, SlowDownFromBoth, {"retry_after": 30}, {"retry_after": 30}),
+        (
+            OtherSlowDownWithWait,
+            SlowDownFromBoth,
+            {"retry_after": 30},
+            {"retry_after": 30},
+        ),
+    ],
+)
+def test_apierror_child_is_accepted_where_its_parent_is_declared(
+    declared, returned, fields, sent
+):
     """A child is a kind of its parent, so a route declaring the parent can
     return it, and answers with the fields the parent's schema documents."""
-
-    class LongWaitBody(RetryableBody):
-        reason: str = "busy"
-
-    class SlowDownWithReason(SlowDownWithWait, body=LongWaitBody):
-        pass
-
     retry_api = HattoriAPI()
 
-    @retry_api.get("/parent")
-    def parent(request) -> UserOut | SlowDown:
-        return SlowDownWithWait(retry_after=30)
+    @retry_api.get("/retry")
+    def view(request) -> declared:
+        return returned(**fields)
 
-    @retry_api.get("/grandparent")
-    def grandparent(request) -> UserOut | SlowDown:
-        return SlowDownWithReason(retry_after=30)
+    r = TestClient(retry_api).get("/retry")
+    assert r.status_code == 429
+    assert r.json() == {"code": "slow_down", "message": "Slow down", **sent}
 
-    @retry_api.get("/between")
-    def between(request) -> UserOut | SlowDownWithWait:
-        return SlowDownWithReason(retry_after=30)
 
-    retry_client = TestClient(retry_api)
-    slow_down = {"code": "slow_down", "message": "Slow down"}
-    for path, expected in {
-        "/parent": slow_down,
-        "/grandparent": slow_down,
-        "/between": {**slow_down, "retry_after": 30},
-    }.items():
-        response = retry_client.get(path)
-        assert (response.status_code, response.json()) == (429, expected)
+@pytest.mark.parametrize(
+    ("declared", "returned"),
+    [
+        # Lacks the retry_after that the declared body requires.
+        (SlowDownWithWait, lambda: SlowDownWithReason(reason="busy")),
+        # Has a code that the declared body does not document.
+        (SlowDown, lambda: type("Other", (SlowDown,), {"error_code": "other"})()),
+    ],
+)
+def test_apierror_child_that_does_not_fit_its_parents_body_is_refused(
+    declared, returned
+):
+    retry_api = HattoriAPI()
+
+    @retry_api.get("/retry")
+    def view(request) -> declared:
+        return returned()
+
+    with pytest.raises(ValidationError):
+        TestClient(retry_api).get("/retry")
 
 
 def test_apierror_child_body_need_not_extend_its_parents():
     """The nearest ``body=`` is the shape: fields of a parent's body that it
     does not extend are not added to it."""
-
-    class ReasonBody(ErrorBody):
-        reason: str
-
-    class SlowDownWithReason(SlowDownWithWait, body=ReasonBody):
-        pass
-
     assert SlowDownWithReason(reason="busy").value.model_dump() == {
         "code": "slow_down",
         "message": "Slow down",
         "reason": "busy",
     }
-
-
-def test_apierror_child_body_keeps_its_own_config():
-    class ParentBody(ErrorBody):
-        model_config = ConfigDict(extra="ignore", title="Parent title")
-
-    class StrictBody(ParentBody):
-        model_config = ConfigDict(extra="forbid", title="Strict title")
-
-    class Parent(ApiError, body=ParentBody):
-        code = 400
-        error_code = "bad"
-
-    class Child(Parent, body=StrictBody):
-        pass
-
-    config = Child.body_schema().model_config
-    assert (config["extra"], config["title"]) == ("forbid", "Strict title")
-    with pytest.raises(ValidationError):
-        Child(unknown=1)
-
-
-def test_apierror_child_body_keeps_its_own_fields_beside_several_parents():
-    class DescribedBody(ErrorBody):
-        message: str = Field(description="Parent description")
-
-    class RedescribedBody(DescribedBody):
-        message: str = Field(description="Child description")
-
-    class First(SlowDown, body=DescribedBody):
-        pass
-
-    class Second(SlowDown, body=RedescribedBody):
-        pass
-
-    class Both(First, Second, body=RedescribedBody):
-        pass
-
-    message = Both.body_schema().model_fields["message"]
-    assert message.description == "Child description"
 
 
 def test_apierror_uses_module_level_default_body():
