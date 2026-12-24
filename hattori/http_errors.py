@@ -25,6 +25,7 @@ The status code comes from the semantic base (``Conflict`` -> 409,
 member's value.
 """
 
+from collections.abc import Generator
 from copy import deepcopy
 from dataclasses import replace
 from enum import Enum
@@ -174,9 +175,6 @@ def narrowed_error_body(error: type, error_code: str) -> type[ErrorBody]:
     # ApiError supplies code and message by their Python names. Accept names
     # on this generated model while retaining aliases and the base's validators.
     body.model_config["validate_by_name"] = True
-    # A route that declares this error can return a subclass that has a body of
-    # its own. Its fields are read off that body, and have to fit this one.
-    body.model_config["from_attributes"] = True
     body.model_rebuild(force=True)
     body.__hattori_error__ = error
     return body
@@ -276,6 +274,49 @@ class ApiError(APIReturn[ErrorBody]):
                 **body_fields,
             )
         )
+
+
+def generated_error_bodies(annotation: Any) -> Generator[type[ErrorBody]]:
+    """The bodies in ``annotation`` that were generated for an error class."""
+    if isinstance(annotation, type) and issubclass(annotation, ErrorBody):
+        if annotation.__hattori_error__ is not None:
+            yield annotation
+    for arg in get_args(annotation):
+        yield from generated_error_bodies(arg)
+
+
+def error_value_as_declared(error: ApiError, annotation: Any) -> Any:
+    """The body of ``error``, as one of those the response ``annotation`` declares.
+
+    A child error can be returned where only its parent is declared. If it has
+    a body of its own that extends the parent's, and the same code, it answers
+    with the parent's: the values it holds for those fields, as they are. Any
+    other body is returned untouched, for validation to accept or refuse.
+    """
+    value: Any = error.value
+    declared = set(generated_error_bodies(annotation))
+    if type(value) in declared:
+        return value
+    for parent in type(error).__mro__[1:]:
+        body = _narrowed_bodies.get(parent)
+        if (
+            body in declared
+            and issubclass(type(value), body.__bases__)
+            and issubclass(parent, ApiError)
+            and parent.error_code == error.error_code
+        ):
+            # Not `model_construct`, which reads values by alias first.
+            held = body.__new__(body)
+            fields = body.model_fields.keys()
+            for name, state in {
+                "__dict__": {k: v for k, v in vars(value).items() if k in fields},
+                "__pydantic_fields_set__": value.model_fields_set & fields,
+                "__pydantic_extra__": value.__pydantic_extra__,
+                "__pydantic_private__": value.__pydantic_private__,
+            }.items():
+                object.__setattr__(held, name, state)
+            return held
+    return value
 
 
 EnumT = TypeVar("EnumT", bound=Enum)

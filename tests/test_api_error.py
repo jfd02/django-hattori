@@ -3,7 +3,7 @@
 from typing import ClassVar
 
 import pytest
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, Json, ValidationError, field_validator
 
 from hattori import ApiError, APIReturn, ErrorBody, HattoriAPI, Schema
 from hattori.http_errors import get_default_error_body, set_default_error_body
@@ -562,6 +562,57 @@ def test_apierror_child_that_does_not_fit_its_parents_body_is_refused(
 
     with pytest.raises(ValidationError):
         TestClient(retry_api).get("/retry")
+
+
+def test_apierror_child_returned_for_its_parent_is_sent_as_it_was_made():
+    """Its values are taken by field name and are not validated again."""
+
+    class ParentBody(ErrorBody):
+        message: str = Field(validation_alias="detail")
+        data: Json[list[int]]
+        retry_after: int = 30
+
+    class ChildBody(ParentBody):
+        detail: str = Field("internal", exclude=True)
+
+    class Parent(ApiError, body=ParentBody):
+        code = 429
+        error_code = "slow_down"
+        message = "Slow down"
+
+    class Child(Parent, body=ChildBody):
+        pass
+
+    retry_api = HattoriAPI()
+
+    @retry_api.get("/retry", exclude_unset=True)
+    def view(request) -> Parent:
+        return Child(data="[1]")
+
+    r = TestClient(retry_api).get("/retry")
+    assert r.status_code == 429
+    assert r.json() == {"code": "slow_down", "message": "Slow down", "data": [1]}
+
+
+def test_apierror_declared_error_does_not_run_its_neighbours_validators():
+    class PickyBody(ErrorBody):
+        @field_validator("message")
+        @classmethod
+        def reads_the_code(cls, value, info):
+            assert info.data["code"] == "picky"
+            return value
+
+    class Picky(ApiError, body=PickyBody):
+        code = 429
+        error_code = "picky"
+
+    retry_api = HattoriAPI()
+
+    @retry_api.get("/retry")
+    def view(request) -> Picky | SlowDown:
+        return SlowDown()
+
+    assert TestClient(retry_api).get("/retry").json()["code"] == "slow_down"
 
 
 def test_apierror_child_body_need_not_extend_its_parents():

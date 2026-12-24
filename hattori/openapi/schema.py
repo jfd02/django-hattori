@@ -19,6 +19,7 @@ from hattori.errors import (
     get_http_error_model,
     get_validation_error_model,
 )
+from hattori.http_errors import generated_error_bodies
 from hattori.openapi.response_unions import REF_TEMPLATE as REF_TEMPLATE
 from hattori.openapi.response_unions import CodeUnion, constant_string
 from hattori.operation import Operation
@@ -716,7 +717,7 @@ class OpenAPISchema(dict):
                     mode="serialization",
                     ref_name_suffix=ref_name_suffix,
                     schema_generator=generator,
-                    error_models=tuple(self._error_body_models(annotation)),
+                    error_models=tuple(generated_error_bodies(annotation)),
                 )[0]
                 if "anyOf" in schema or "oneOf" in schema or "$ref" in schema:
                     self._response_unions.append(schema)
@@ -917,13 +918,6 @@ class OpenAPISchema(dict):
             index += 1
             candidate = f"{name}_{index}"
         return candidate
-
-    def _error_body_models(self, annotation: Any) -> Generator[type[ErrorBody]]:
-        if isinstance(annotation, type) and issubclass(annotation, ErrorBody):
-            if annotation.__hattori_error__ is not None:
-                yield annotation
-        for arg in get_args(annotation):
-            yield from self._error_body_models(arg)
 
     def _document_error_messages(self) -> None:
         """Show each error's declared message as the example of its ``message``.
