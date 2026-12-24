@@ -137,6 +137,49 @@ def resolve_error_body_base(cls: type) -> type[ErrorBody]:
     return _default_error_body
 
 
+def _body_declared_by(cls: type) -> tuple[type | None, type | None]:
+    """The classes ``cls`` takes its ``error_code`` and its ``body=`` from."""
+
+    def nearest(name: str) -> type | None:
+        declaring = (k for k in cls.__mro__ if vars(k).get(name) is not None)
+        return next(declaring, None)
+
+    return nearest("error_code"), nearest("__hattori_response_body_base__")
+
+
+def _body_bases(error: type, base: type[ErrorBody]) -> tuple[type[ErrorBody], ...]:
+    """What the body of ``error`` derives from: ``base``, and its parents' bodies.
+
+    A route that declares a parent accepts instances of the parent's body, so
+    the body of an error returned there has to be one. It can be if the two
+    have the same code and ``base`` extends the shape of the parent's.
+    """
+    code_from, _ = _body_declared_by(error)
+    parents = [
+        parent.body_schema()
+        for parent in error.__bases__
+        if issubclass(parent, ApiError) and _body_declared_by(parent)[0] is code_from
+    ]
+    extended = [
+        body
+        for body in dict.fromkeys(parents)
+        if all(
+            issubclass(base, shape)
+            for shape in body.__mro__
+            if vars(shape).get("__hattori_error__") is None
+        )
+    ]
+    # Pydantic takes a field from the first base that has it, which has to be
+    # `base` or a body built on it.
+    extended.sort(key=lambda body: not issubclass(body, base))
+    bases = [base, *extended]
+    return tuple(
+        body
+        for body in bases
+        if not any(other is not body and issubclass(other, body) for other in bases)
+    )
+
+
 def narrowed_error_body(error: type, error_code: str) -> type[ErrorBody]:
     """A body model for ``error`` whose ``code`` is the constant ``error_code``."""
     base = resolve_error_body_base(error)
@@ -155,12 +198,19 @@ def narrowed_error_body(error: type, error_code: str) -> type[ErrorBody]:
     # still there once the type is narrowed. A Literal of a runtime value is
     # not a type mypy can check against `create_model`'s field types.
     code_type: Any = Annotated[Literal[error_code], code_field]
+    # Pydantic merges the config of several bases with the last one winning, so
+    # the base's own is given again. Its title is not: a Schema's is not passed
+    # on to the classes below it, and giving it would do that.
+    config = {k: v for k, v in base.model_config.items() if k != "title"}
     body: type[ErrorBody] = pydantic.create_model(
         error.__name__,
-        __base__=base,
+        __base__=_body_bases(error, base),
         __module__=error.__module__,
+        __cls_kwargs__=config,
         code=(code_type, ...),
     )
+    if body.model_config.get("title") is not None:
+        body.model_config["title"] = base.model_config.get("title")
     # ApiError supplies code and message by their Python names. Accept names
     # on this generated model while retaining aliases and the base's validators.
     body.model_config["validate_by_name"] = True
@@ -171,16 +221,6 @@ def narrowed_error_body(error: type, error_code: str) -> type[ErrorBody]:
 
 # The body of each error class that has its own, once it has been needed.
 _narrowed_bodies: dict[type, type[ErrorBody]] = {}
-
-
-def _body_declared_by(cls: type) -> tuple[type | None, type | None]:
-    """The classes ``cls`` takes its ``error_code`` and its ``body=`` from."""
-
-    def nearest(name: str) -> type | None:
-        declaring = (k for k in cls.__mro__ if vars(k).get(name) is not None)
-        return next(declaring, None)
-
-    return nearest("error_code"), nearest("__hattori_response_body_base__")
 
 
 class ApiError(APIReturn[ErrorBody]):
