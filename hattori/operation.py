@@ -50,6 +50,7 @@ from hattori.errors import (
     HttpError,
     ValidationErrorContext,
 )
+from hattori.http_errors import ApiError, error_value_as_declared
 from hattori.params.models import TModels
 from hattori.responses import APIReturn, dump_model
 from hattori.returns import (
@@ -792,6 +793,7 @@ class Guard:
             return result
 
         status: int
+        error = result if isinstance(result, ApiError) else None
         if isinstance(result, APIReturn):
             status = type(result).code
             # The return annotation is the contract: a status it does not
@@ -825,6 +827,11 @@ class Guard:
             return temporal_response
 
         ctx = {"request": request, "response_status": status}
+
+        if error is not None:
+            result = error_value_as_declared(
+                error, response_model.model_fields["response"].annotation
+            )
 
         # Whatever the endpoint returned is validated against the declared type and
         # dumped through it, so only the fields that type declares go out. An

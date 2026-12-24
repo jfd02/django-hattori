@@ -25,6 +25,7 @@ The status code comes from the semantic base (``Conflict`` -> 409,
 member's value.
 """
 
+from collections.abc import Generator
 from copy import deepcopy
 from dataclasses import replace
 from enum import Enum
@@ -137,6 +138,16 @@ def resolve_error_body_base(cls: type) -> type[ErrorBody]:
     return _default_error_body
 
 
+def _body_declared_by(cls: type) -> tuple[type | None, type | None]:
+    """The classes ``cls`` takes its ``error_code`` and its ``body=`` from."""
+
+    def nearest(name: str) -> type | None:
+        declaring = (k for k in cls.__mro__ if vars(k).get(name) is not None)
+        return next(declaring, None)
+
+    return nearest("error_code"), nearest("__hattori_response_body_base__")
+
+
 def narrowed_error_body(error: type, error_code: str) -> type[ErrorBody]:
     """A body model for ``error`` whose ``code`` is the constant ``error_code``."""
     base = resolve_error_body_base(error)
@@ -169,7 +180,7 @@ def narrowed_error_body(error: type, error_code: str) -> type[ErrorBody]:
     return body
 
 
-# The body of each error class that declares a code, once it has been needed.
+# The body of each error class that has its own, once it has been needed.
 _narrowed_bodies: dict[type, type[ErrorBody]] = {}
 
 
@@ -197,7 +208,7 @@ class ApiError(APIReturn[ErrorBody]):
     Every subclass that declares an ``error_code`` gets a body model of its own
     whose ``code`` is narrowed to ``Literal["<error_code>"]``, so a generated
     client can discriminate on it. To extend the body with extra fields, pass a
-    ``body=`` base::
+    ``body=`` base, on that class or on a subclass that inherits its code::
 
         class RateLimited(ApiError, body=RetryableErrorBody):
             code = 429
@@ -230,25 +241,29 @@ class ApiError(APIReturn[ErrorBody]):
     def body_schema(cls) -> type[ErrorBody]:
         """The body model this error answers with.
 
-        A class that declares an ``error_code`` has a body of its own, narrowed
-        to that code. One that declares none, such as an abstract intermediate
-        that just pins ``code``, answers with the body of the nearest class
-        above it that does, and with a plain :class:`ErrorBody` if there is none.
+        A class that declares an ``error_code`` or a ``body=`` has a body of its
+        own, narrowed to its ``error_code``, declared or inherited. So does one
+        that inherits the two from different parents. Any other shares its
+        parent's body. One with no ``error_code`` even to inherit, such as an
+        abstract intermediate, answers with a plain :class:`ErrorBody`.
 
         The body is built the first time it is asked for, from the nearest
         ``body=`` or else the default body in force then, and is that class's
         body from then on: everything that has seen it agrees.
         """
-        for klass in cls.__mro__:
-            if issubclass(klass, ApiError) and "error_code" in vars(klass):
-                body = _narrowed_bodies.get(klass)
-                if body is None:
-                    # Threads that ask together may each build one. The first
-                    # in is the one all of them are handed.
-                    built = narrowed_error_body(klass, klass.error_code)
-                    body = _narrowed_bodies.setdefault(klass, built)
-                return body
-        return ErrorBody
+        body = _narrowed_bodies.get(cls)
+        if body is not None:
+            return body
+        if not hasattr(cls, "error_code"):
+            return ErrorBody
+        declared_by = _body_declared_by(cls)
+        for base in cls.__bases__:
+            if issubclass(base, ApiError) and _body_declared_by(base) == declared_by:
+                return base.body_schema()
+        # Threads that ask together may each build one. The first in is the
+        # one all of them are handed.
+        built = narrowed_error_body(cls, cls.error_code)
+        return _narrowed_bodies.setdefault(cls, built)
 
     def __init__(self, message: str | None = None, **body_fields: Any) -> None:
         body_type = self.body_schema()
@@ -259,6 +274,49 @@ class ApiError(APIReturn[ErrorBody]):
                 **body_fields,
             )
         )
+
+
+def generated_error_bodies(annotation: Any) -> Generator[type[ErrorBody]]:
+    """The bodies in ``annotation`` that were generated for an error class."""
+    if isinstance(annotation, type) and issubclass(annotation, ErrorBody):
+        if annotation.__hattori_error__ is not None:
+            yield annotation
+    for arg in get_args(annotation):
+        yield from generated_error_bodies(arg)
+
+
+def error_value_as_declared(error: ApiError, annotation: Any) -> Any:
+    """The body of ``error``, as one of those the response ``annotation`` declares.
+
+    A child error can be returned where only its parent is declared. If it has
+    a body of its own that extends the parent's, and the same code, it answers
+    with the parent's: the values it holds for those fields, as they are. Any
+    other body is returned untouched, for validation to accept or refuse.
+    """
+    value: Any = error.value
+    declared = set(generated_error_bodies(annotation))
+    if type(value) in declared:
+        return value
+    for parent in type(error).__mro__[1:]:
+        body = _narrowed_bodies.get(parent)
+        if (
+            body in declared
+            and issubclass(type(value), body.__bases__)
+            and issubclass(parent, ApiError)
+            and parent.error_code == error.error_code
+        ):
+            # Not `model_construct`, which reads values by alias first.
+            held = body.__new__(body)
+            fields = body.model_fields.keys()
+            for name, state in {
+                "__dict__": {k: v for k, v in vars(value).items() if k in fields},
+                "__pydantic_fields_set__": value.model_fields_set & fields,
+                "__pydantic_extra__": value.__pydantic_extra__,
+                "__pydantic_private__": value.__pydantic_private__,
+            }.items():
+                object.__setattr__(held, name, state)
+            return held
+    return value
 
 
 EnumT = TypeVar("EnumT", bound=Enum)
